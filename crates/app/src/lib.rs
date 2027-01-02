@@ -223,7 +223,7 @@ use serde_json::{Value, json};
 pub use board_outputs::package::{PackageMode, PackagePublication, publish_package_folder};
 #[cfg(not(target_arch = "wasm32"))]
 pub use editor_windows::app_icon;
-pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, desktop_window_chrome};
+pub use editor_windows::{APP_ID, APP_TITLE, MAIN_WINDOW_MIN_SIZE, STORAGE_NAME, desktop_window_chrome};
 pub use pcbcraft_chrome::i18n::LanguageChoice;
 pub use preferences::{Navigation, Preferences, ScrollAction, ThemeChoice, ZoomAround};
 use project_files::SaveFormat;

@@ -523,7 +523,7 @@ impl PartsBrowser {
                             if narrow {
                                 self.category_selector(ui, &catalog_results, &categories);
                             }
-                            choices = self.results(ui, entries, &catalog_results.duplicates, owner, false);
+                            choices = self.results(ui, entries, &catalog_results, owner, false);
                         }
                     }
                     chrome::Region::Preview => self.preview(ui, entries, sources, libraries),
@@ -546,7 +546,7 @@ impl PartsBrowser {
                 let field = properties::text(ui, "Value", &mut self.value);
                 self.part_controls(ui, libraries);
                 self.focus_ids.push(field.id);
-                choices = self.results(ui, entries, &catalog_results.duplicates, owner, short);
+                choices = self.results(ui, entries, &catalog_results, owner, short);
                 choices.confirm |= ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && (choices.focused || self.focused(ui.ctx()))
                     && !egui::Popup::is_any_open(ui.ctx());
@@ -727,25 +727,29 @@ impl PartsBrowser {
     /// Render identical selected identities and drag payloads in either presentation. Compact
     /// rows keep selection separate from placement; double-click and focused Enter can confirm.
     /// Automation handles retain the row's typed library identity even when labels collide.
-    /// Expanded rows show Part, Default value and Library columns; `duplicates` names the parts
-    /// whose rows also show their library identity.
-    fn results(&mut self, ui: &mut Ui, entries: &[Entry], duplicates: &std::collections::BTreeSet<String>, owner: ViewInput, short: bool) -> Choices {
+    /// Show the revision before the name when multiple revisions are offered, so even a
+    /// truncated tile distinguishes the reviewed part from the latest one.
+    fn results(&mut self, ui: &mut Ui, entries: &[Entry], rows: &results::Results, owner: ViewInput, short: bool) -> Choices {
         let mut choices = Choices::default();
         let reveal = self.reveal_selection.then(|| entries.iter().position(|entry| Some(entry.key()) == self.selected)).flatten();
         if reveal.is_some() {
             self.reveal_selection = false;
         }
-        let identity = |entry: &Entry| {
+        let labels = |entry: &Entry| {
             let (Key::Part(library, id, revision) | Key::Symbol(library, id, revision)) = entry.key();
-            duplicates.contains(entry.name()).then(|| format!("{library}/{id} r{revision}"))
+            let address = (library, id);
+            if entry.1.is_some() && rows.multiple_revisions.contains(&address) {
+                return (Some(format!("r{revision} · {}", entry.name())), Some(format!("{}/{}", address.0, address.1)));
+            }
+            (None, rows.duplicates.contains(entry.name()).then(|| format!("{}/{} r{revision}", address.0, address.1)))
         };
         if self.mode == Mode::Expanded {
             chrome::part_list(ui, entries, reveal, |ui, table, entry| {
-                let identity = identity(entry);
+                let (label, identity) = labels(entry);
                 let response = chrome::part_row(
                     ui,
                     table,
-                    entry.name(),
+                    label.as_deref().unwrap_or_else(|| entry.name()),
                     entry.default_value(),
                     entry.library(),
                     identity.as_deref(),
@@ -756,13 +760,13 @@ impl PartsBrowser {
         } else {
             let view = catalog::view_picker(ui, &mut self.view, short);
             catalog::grid(ui, view, entries, reveal, |ui, entry, width| {
-                let identity = identity(entry);
+                let (label, identity) = labels(entry);
                 let response = catalog::tile(
                     ui,
                     view,
                     width,
                     catalog::Item {
-                        name: entry.name(),
+                        name: label.as_deref().unwrap_or_else(|| entry.name()),
                         value: entry.default_value(),
                         identity: identity.as_deref(),
                         selected: self.selected == Some(entry.key()),
@@ -839,7 +843,8 @@ impl PartsBrowser {
                     ui.label(entry.0.pins().len().to_string());
                 });
                 properties::section(ui, "Source");
-                ui.label(format!("{} · r{}", collection_name(&Collection::Library(entry.0.library.clone()), sources), entry.0.revision()));
+                let revision = entry.1.as_ref().map_or_else(|| entry.0.revision(), |part| part.definition.revision);
+                ui.label(format!("{} · r{revision}", collection_name(&Collection::Library(entry.library().to_owned()), sources)));
             });
         });
     }

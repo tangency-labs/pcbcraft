@@ -90,6 +90,224 @@ fn git(docs: Documents) -> Arc<NativeSource> {
     Arc::new(source)
 }
 
+thread_local! {
+    pub(super) static STRUCTURAL_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The 128 variants share two structural evaluations per catalog, not placement
+/// cache entries. Cache broken roots too, but still reject a variant's bad package.
+#[test]
+fn git_validation_resolves_each_exact_part_once_per_catalog_pass() {
+    let mut docs = resistor_documents();
+    let symbols = Documents::from([
+        ("library.json".into(), docs["library.json"].clone()),
+        ("symbols/resistor.json".into(), docs.remove("symbols/resistor.json").unwrap()),
+    ]);
+    let mut second: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    second["revision"] = json!(2);
+    docs.insert("parts/resistor-v2.json".into(), second.to_string());
+    let mut record = ManufacturerPart::read(include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")).unwrap();
+    for i in 0..128 {
+        record.id = format!("variant-{i}");
+        record.mpn = format!("TEST-{i}");
+        record.part.revision = 1 + i % 2;
+        docs.insert(format!("manufacturer-parts/{}.json", record.id), record.encode().unwrap());
+    }
+    let source = git(docs.clone());
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+    assert_eq!(source.items().iter().filter_map(Item::manufacturer_part).count(), 128);
+    let mut live = Catalog::default();
+    live.install("symbols", git(symbols)).unwrap();
+    STRUCTURAL_EVALUATIONS.set(0);
+    live.install("parts", source).unwrap();
+    assert_eq!(STRUCTURAL_EVALUATIONS.replace(0), 2);
+    assert!(!live.part_is_cached(&record.part), "structural validation cannot authorize placement");
+
+    let mut candidate = live.clone();
+    live.check_git_consumers("", &candidate).unwrap();
+    assert_eq!(STRUCTURAL_EVALUATIONS.replace(0), 4, "two revisions each on live and staged catalogs");
+    candidate.mark_unavailable("symbols");
+    assert!(live.check_git_consumers("", &candidate).unwrap_err().to_string().contains("Symbol"));
+    STRUCTURAL_EVALUATIONS.set(0);
+    candidate.check_git_consumers("", &live).unwrap();
+    assert_eq!(STRUCTURAL_EVALUATIONS.replace(0), 2, "broken roots are cached and do not prevent repairs");
+
+    // A cached generic part must not excuse an invalid package on a later orderable variant.
+    record.id = "zzz-invalid".into();
+    record.package = "absent".into();
+    docs.insert("manufacturer-parts/zzz-invalid.json".into(), record.encode().unwrap());
+    let mut invalid = live.clone();
+    let error = invalid.install("parts", git(docs)).unwrap_err().to_string();
+    assert!(error.contains("declared package variant"), "{error}");
+}
+
+/// Two four-record reviews fill the test budget even after disconnect. Replacing
+/// one fits; a third must fail without evicting the first review's provider checks.
+#[test]
+fn part_fetch_review_limit_survives_disconnects_and_counts_replacements_once() {
+    let mut session = Session::default();
+    // Two reviews of four records apiece (part, category, footprint and symbol).
+    Arc::make_mut(&mut session.libraries).review_record_limit = Some(8);
+    let mut parts = resistor_documents();
+    let symbols = Documents::from([
+        ("library.json".into(), parts["library.json"].clone()),
+        ("symbols/resistor.json".into(), parts.remove("symbols/resistor.json").unwrap()),
+    ]);
+    let preview = |session: &Session, revision: u32| {
+        let mut docs = parts.clone();
+        let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+        part["revision"] = json!(revision);
+        docs.insert("parts/resistor.json".into(), part.to_string());
+        session.begin_part_fetch().preview(BTreeMap::from([("parts".into(), git(docs)), ("symbols".into(), git(symbols.clone()))])).unwrap()
+    };
+    for revision in [1, 2, 1] {
+        let offer = preview(&session, revision);
+        let key = offer.parts()[0].clone();
+        session.accept_part_fetch(offer, &key).unwrap();
+        for id in ["parts", "symbols"] {
+            session.execute(REMOVE, &json!({"source":id})).unwrap();
+        }
+        assert!(session.libraries().placement_parts("parts-demo").is_empty());
+    }
+    let before = session.libraries.clone();
+    let offer = preview(&session, 3);
+    let key = offer.parts()[0].clone();
+    assert!(session.accept_part_fetch(offer, &key).unwrap_err().contains("at most 8"));
+    assert!(Arc::ptr_eq(&before, &session.libraries));
+    assert_eq!(session.libraries().fetched_parts.len(), 2);
+
+    // Refusing a new review must not evict the first one or permit an identical folder
+    // to substitute for its missing Git symbol on reconnect.
+    session.install_library_source("symbols", git(symbols.clone())).unwrap();
+    session.install_library_source("parts", git(parts)).unwrap();
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    assert!(session.libraries().resolve_part(&reference).unwrap().reviewed_digest.is_some());
+    session.execute(REMOVE, &json!({"source":"symbols"})).unwrap();
+    assert!(session.libraries().resolve_part(&reference).is_err());
+    session.install_library_source("folder", Arc::new(NativeSource::load(&symbols).unwrap())).unwrap();
+    assert!(session.libraries().resolve_part(&reference).unwrap_err().contains("reviewed Git source"));
+    assert!(session.libraries().placement_parts("parts-demo").is_empty());
+}
+
+/// With one work unit per poll, cooperative resolution must cache the same reviewed
+/// digest as synchronous resolution and reject an identical but unreviewed symbol source.
+#[test]
+fn resolve_part_cooperative_enforces_reviewed_closure_and_caches_digest() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    let resolve_coop = |catalog: &Catalog, reference: &Reference| -> Result<ResolvedPart, String> {
+        let meter = WorkMeter::default();
+        let mut future = std::pin::pin!(catalog.resolve_part_cooperative(reference, &meter));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            meter.set_budget(1);
+            match future.as_mut().poll(&mut cx) {
+                Poll::Pending => continue,
+                Poll::Ready(result) => return result.cloned(),
+            }
+        }
+    };
+
+    let mut session = Session::default();
+    let mut parts = resistor_documents();
+    let symbols = Documents::from([
+        ("library.json".into(), parts["library.json"].clone()),
+        ("symbols/resistor.json".into(), parts.remove("symbols/resistor.json").unwrap()),
+    ]);
+    let providers = BTreeMap::from([("parts".into(), git(parts)), ("symbols".into(), git(symbols.clone()))]);
+    let offer = session.begin_part_fetch().preview(providers).unwrap();
+    let key = offer.parts()[0].clone();
+    session.accept_part_fetch(offer, &key).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let cold_sync = session.libraries().clone();
+    assert!(!session.libraries().part_is_cached(&reference));
+    let coop = resolve_coop(session.libraries(), &reference).unwrap();
+    assert!(session.libraries().part_is_cached(&reference));
+    let sync = cold_sync.resolve_part(&reference).unwrap();
+    assert!(coop.reviewed_digest.is_some());
+    assert_eq!(coop.reviewed_digest, sync.reviewed_digest);
+    assert_eq!(part_digest(&coop), part_digest(sync));
+
+    // Replacing the reviewed Git symbol provider with an identical folder copy must fail
+    // on the cooperative path too, never caching an unreviewed success.
+    session.execute(REMOVE, &json!({"source":"symbols"})).unwrap();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&symbols).unwrap())).unwrap();
+    assert!(!session.libraries().part_is_cached(&reference));
+    let error = resolve_coop(session.libraries(), &reference).unwrap_err();
+    assert!(error.contains("reviewed Git source"), "{error}");
+    assert!(session.libraries().resolve_part(&reference).unwrap_err().contains("reviewed Git source"));
+}
+
+/// A legacy part needs both its authored Git records and the normalized placement
+/// records. With built-in Basic components enabled, preview and acceptance must
+/// give an actionable disable-built-in refusal; once disabled, selecting both Git
+/// providers succeeds and an identical folder must not take over normalized records.
+#[test]
+fn part_fetch_reviews_authored_and_normalized_git_dependencies() {
+    let mut session = Session::default();
+    let subset = |docs: Documents| {
+        Documents::from([
+            ("library.json".into(), docs["library.json"].clone()),
+            ("symbols/resistor-v2.json".into(), docs["symbols/resistor-v2.json"].clone()),
+            ("footprints/resistor-0603.json".into(), docs["footprints/resistor-0603.json"].clone()),
+        ])
+    };
+    let legacy = subset(crate::library::compatibility::documents());
+    let current = subset(crate::library::bundled_documents().find(|(id, _)| *id == "basic-components").unwrap().1);
+    let mut parts = resistor_documents();
+    parts.remove("symbols/resistor.json");
+    parts.remove("footprints/resistor-0603.json");
+    let mut part: Value = serde_json::from_str(&parts["parts/resistor.json"]).unwrap();
+    part["symbol"] = json!({"library":"starter","id":"resistor","revision":2});
+    part["packages"]["0603"]["footprint"] = json!({"library":"starter","id":"resistor-0603","revision":4});
+    parts.insert("parts/resistor.json".into(), part.to_string());
+
+    let target = git(current.clone());
+    // With built-in Basic components enabled, built-in records win over Git connections
+    // and cannot be selected; report an actionable refusal for both bundled sources.
+    for (current_id, expected_source) in [("current", "bundled-basic-components"), ("a-current", "bundled-starter")] {
+        let providers =
+            BTreeMap::from([("parts".into(), git(parts.clone())), ("legacy".into(), git(legacy.clone())), (current_id.into(), target.clone())]);
+        let preview = session.begin_part_fetch().preview(providers).unwrap();
+        let key = preview.parts()[0].clone();
+        let error = preview.records(&key).unwrap_err();
+        assert!(error.contains(expected_source), "{error}");
+        assert!(error.contains("disable the built-in Basic components provider"), "{error}");
+        assert!(error.contains("legacy starter compatibility source"), "{error}");
+        assert!(!error.contains("Select the connection"), "{error}");
+        assert_eq!(session.accept_part_fetch(preview, &key).unwrap_err(), error);
+        assert!(!session.libraries().has_available_source("parts"));
+    }
+
+    session.set_builtin_library_enabled("basic-components", false).unwrap();
+    session.install_library_source("current", target.clone()).unwrap();
+    let mut providers = BTreeMap::from([("parts".into(), git(parts)), ("legacy".into(), git(legacy))]);
+    let preview = session.begin_part_fetch().preview(providers.clone()).unwrap();
+    let key = preview.parts()[0].clone();
+    assert!(preview.records(&key).unwrap_err().contains("catalog source current"));
+    assert!(session.accept_part_fetch(preview, &key).unwrap_err().contains("catalog source current"));
+    assert!(!session.libraries().has_available_source("parts"));
+
+    providers.insert("current".into(), target);
+    let preview = session.begin_part_fetch().preview(providers).unwrap();
+    session.accept_part_fetch(preview, &key).unwrap();
+    let reviewed = &session.libraries().fetched_parts[&key];
+    for (library, provider) in [("starter", "legacy"), ("basic-components", "current")] {
+        for (kind, id, revision) in [(Kind::Symbol, "resistor", 2), (Kind::Footprint, "resistor-0603", 4)] {
+            let dependency = Key { kind, library: library.into(), id: id.into(), revision };
+            assert_eq!(reviewed[&dependency].source_id, provider);
+        }
+    }
+    let reference = Reference { library: key.library, id: key.id, revision: key.revision };
+    assert!(session.libraries().resolve_part(&reference).is_ok());
+    session.execute(REMOVE, &json!({"source":"current"})).unwrap();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&current).unwrap())).unwrap();
+    assert!(session.libraries().resolve_part(&reference).unwrap_err().contains("reviewed Git source current"));
+}
+
 /// I2 No poisoning: once the provider loads, `good` validates alone with no alone-valid rival and
 /// restores, while `bad` stays out. If both are usable, the earlier ID wins.
 #[test]

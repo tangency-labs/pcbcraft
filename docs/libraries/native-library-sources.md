@@ -65,7 +65,7 @@ If the revision changed, preview again. Errors keep your inputs for correction;
 The Library workspace and Parts Catalog read the same verified native records.
 After saving, selecting the Git connection in **Parts Library** shows its origin,
 current resolved revision and offline availability, with **Refresh** and
-**Disconnect** actions in the Sources ribbon. If **Refresh** detects local edits to
+**Disconnect** actions in the Sources ribbon. If **Refresh** or **Fetch and preview** detects local edits to
 the cached snapshot, the already-loaded catalog stays in memory while the header
 reports that its cache cannot reopen offline until a later verification succeeds.
 On placement, the project records
@@ -102,6 +102,54 @@ are fetched into the snapshot, not external model or image payloads.
 Before a fetch, cleanup can reclaim unused snapshots. It keeps the registrations
 read at startup and any submitted for saving during this session. If desktop
 instances overlap, cleanup waits until a later launch with no other instance.
+
+### Fetch part with dependencies (desktop)
+
+In **Parts Library**, expand **Fetch part with dependencies**. Select the saved
+Git connection for the generic part and the ones supplying its symbol, the
+categories bound by the part and symbol, package footprints and any bound
+model records (up to 32 connections together).
+If a source is missing, use **Add connection** first. For a new split library,
+connect the providers before the part. Descriptive links in the records are
+not download addresses.
+
+Choose **Fetch and preview**. PCBcraft verifies each selected snapshot or, if
+missing, asks that repository for the saved commit, not today's branch head.
+On refresh, addresses and fingerprints of records that disappeared from the
+tree are kept separately from the cache in `git-history` in the personal app
+data directory. Keep that history when clearing cached documents. The rebuilt
+snapshot, including revision history, must match the saved digest. If the
+server no longer offers the commit, the cache was edited or the required
+history is missing, restore the original cache or reconnect.
+Select the exact part revision and review the
+records, commits, fingerprints and packages. If two selected sources supply
+the same record, select just the intended provider and retry. If the catalog
+already takes that record from a different source, select that connection or
+disconnect it first. If a built-in library takes precedence over a selected Git
+connection, disable that built-in provider in **Preferences → Libraries** (or
+through `app.set_preferences`) and retry, because built-in libraries cannot be
+selected or disconnected as Git connections. When a legacy `starter` symbol or
+footprint resolves to `basic-components`, the review requires selected Git
+providers for both the original record and the one used for placement: disable
+the built-in **Basic components** provider in **Preferences → Libraries**
+(`builtin_basic_components: false`) before retrying, which also disables the
+legacy `starter` compatibility source so the selected Git providers supply both
+sets of reviewed records. Footprint-only revisions remain
+valid in Parts Library, but cannot be accepted for schematic placement without
+a symbol.
+
+**Use connections in Parts Catalog** makes the validated connections available
+together. It doesn't place a part, publish a definition or update any project
+pins. If you accept an older revision, Parts Catalog lists it alongside the
+latest one for this session. Choose the row with the reviewed revision number.
+If another source takes precedence for a reviewed record, even an identical
+folder copy, new placement is blocked until you restore the reviewed sources
+or review the new Git selection. The session remembers up to 8,192 reviewed
+records, including disconnected sources. Shared dependencies count once per
+reviewed part revision. Reviewing the same revision replaces its previous
+review; exceeding the limit leaves previous reviews intact. Restart the app
+to begin a new session. Place the part and save to carry its definitions
+offline. The workspace, Parts Catalog and `library.resolve_part` use the same catalog.
 
 Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`
 with the required `view` ID (from `inspect_editor`), `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); `action: refresh` (with `view` and `source`) and `action: cancel_git` (with `view`) also require `view` to refresh a registered connection or stop the active fetch. Follow `inspect_editor.library_git`
@@ -1626,7 +1674,8 @@ loaded libraries, part names/IDs and manufacturer/MPN metadata. The number of na
 sources is not capped; each source keeps its bounds of 8,192 files and 32 MiB,
 with the existing 1 MiB per-file limit, within the 1 GiB total described above.
 
-The Parts Catalog is one list with one row per reusable part. Expanded results
+The Parts Catalog is one list with one row per reusable part, plus any older
+revisions explicitly accepted through **Fetch part with dependencies**. Expanded results
 use a dense table with Part, Default value and Library source columns, with the
 selected symbol and package details on the right. A part's orderable
 manufacturer parts are its options in the details pane's **Manufacturer part**

@@ -9,6 +9,7 @@ pub(super) struct Results {
     pub sources: serde_json::Value,
     search: Vec<String>,
     pub duplicates: BTreeSet<String>,
+    pub multiple_revisions: BTreeSet<(String, String)>,
     pub library_counts: BTreeMap<String, usize>,
     /// Row counts per category name, or none for Uncategorized: index 0 counts every row, index 1
     /// only the rows that "Has manufacturer parts" keeps.
@@ -29,7 +30,7 @@ fn eligible(entry: &Entry, manufacturer_only: bool) -> bool {
 fn loaded_names(catalog: &library::sources::Catalog) -> [Vec<String>; 2] {
     use library::sources::Kind;
     let mut packages = BTreeMap::new();
-    for part in catalog.search("", Some(Kind::Part)).into_iter().filter_map(|(_, item)| item.part()) {
+    for part in catalog.placement_parts("") {
         for package in part.packages.values() {
             packages.entry(package.name.to_lowercase()).or_insert_with(|| package.name.clone());
         }
@@ -89,10 +90,18 @@ impl PartsBrowser {
             })
             .collect();
         let mut names = BTreeMap::<&str, usize>::new();
+        let mut seen_parts = BTreeSet::new();
+        let mut multiple_revisions = BTreeSet::new();
         let mut library_counts = BTreeMap::<String, usize>::new();
         let mut category_counts = [BTreeMap::<Option<String>, usize>::new(), BTreeMap::new()];
         for entry in &all {
             *names.entry(entry.name()).or_default() += 1;
+            if let Some(part) = &entry.1 {
+                let definition = &part.definition;
+                if !seen_parts.insert((&definition.library, &definition.id)) {
+                    multiple_revisions.insert((definition.library.clone(), definition.id.clone()));
+                }
+            }
             *library_counts.entry(entry.library().to_owned()).or_default() += 1;
             for manufacturer_only in [false, true] {
                 if eligible(entry, manufacturer_only) {
@@ -108,7 +117,23 @@ impl PartsBrowser {
             .map(|c| c.name.clone())
             .collect();
         let names = loaded_names(catalog);
-        let rows = Arc::new(Results { sources: catalog.inspect(), search, duplicates, library_counts, category_counts, categories, names, all });
+        let rows = Arc::new(Results {
+            sources: catalog.inspect(),
+            search,
+            duplicates,
+            multiple_revisions,
+            library_counts,
+            category_counts,
+            categories,
+            names,
+            all,
+        });
+        if let Some(key) = &self.selected
+            && let Some(part) = &mut self.part
+            && let Some(resolved) = rows.all.iter().find(|e| e.key() == *key).and_then(|e| e.1.as_ref())
+        {
+            part.resolved = resolved.clone();
+        }
         self.results = Some((catalog.cache_identity(), rows.clone()));
         self.query_results = None;
         rows

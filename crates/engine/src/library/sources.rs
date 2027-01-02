@@ -2,6 +2,9 @@
 mod compare;
 mod deletion;
 mod export;
+mod fetch_part;
+use fetch_part::ReviewedPart;
+pub use fetch_part::{PartFetch, PartPreview};
 pub mod inventory;
 pub mod lifecycle;
 mod local_footprint;
@@ -1462,6 +1465,16 @@ pub struct GitOrigin {
 }
 
 impl GitOrigin {
+    /// Retain only bounded coordinates that can also be saved as a project pin.
+    fn valid(&self) -> bool {
+        let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        Self::valid_location(&self.origin, &self.folder)
+            && matches!(self.commit.len(), 40 | 64)
+            && hex(&self.commit)
+            && self.snapshot_sha256.len() == 64
+            && hex(&self.snapshot_sha256)
+    }
+
     /// Validate portable coordinates both when connecting and when reading project pins.
     pub fn valid_location(origin: &str, folder: &str) -> bool {
         let safe = |path: &str| {
@@ -1904,6 +1917,11 @@ pub struct Catalog {
     field_conflicts: BTreeSet<String>,
     /// Read-only resolution is cached by exact identity and invalidated on every catalog mutation.
     resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,
+    /// Parts accepted via explicit Git fetch with the exact reviewed dependency closure
+    /// (winning source ID, Git provenance, file path, and item digest for every record).
+    fetched_parts: BTreeMap<Key, Arc<ReviewedPart>>,
+    #[cfg(test)]
+    review_record_limit: Option<usize>,
     disabled_builtin: BTreeSet<String>,
     manufacturer_index: BTreeMap<Reference, Vec<Reference>>,
     inspection: OnceLock<Value>,
@@ -1913,8 +1931,33 @@ pub struct Catalog {
     budget: Option<usize>,
 }
 
+/// Structural results live for one Git integrity pass on one immutable catalog. In particular,
+/// they must neither consult nor populate the placement cache, which enforces reviewed provenance.
+struct GitParts<'a> {
+    catalog: &'a Catalog,
+    parts: BTreeMap<Reference, Result<ResolvedPart, String>>,
+}
+
+impl<'a> GitParts<'a> {
+    fn new(catalog: &'a Catalog) -> Self {
+        Self { catalog, parts: BTreeMap::new() }
+    }
+
+    /// Share successes and failures across the generic record and its orderable variants.
+    fn part(&mut self, reference: &Reference) -> Result<&ResolvedPart, String> {
+        self.parts.entry(reference.clone()).or_insert_with(|| self.catalog.resolve_part_structural(reference)).as_ref().map_err(Clone::clone)
+    }
+
+    /// Check each manufacturer's own package and specifications against the shared resolution.
+    fn manufacturer(&mut self, reference: &Reference) -> Result<(), String> {
+        let item = self.catalog.exact(reference, Kind::ManufacturerPart)?;
+        let record = item.manufacturer_part().ok_or("Expected a manufacturer-part record.")?;
+        record.validate_part(self.part(&record.part)?)
+    }
+}
+
 /// One validated library snapshot of a part and all definitions it requires; no project mutation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ResolvedPart {
     pub definition: Arc<PartDefinition>,
     pub symbol: Option<Arc<SymbolDefinition>>,
@@ -1922,7 +1965,20 @@ pub struct ResolvedPart {
     pub footprints: BTreeMap<String, Arc<FootprintDefinition>>,
     /// The model records the packages bind, when loaded. A binding without one stays as authored.
     pub models: BTreeMap<Reference, Arc<ModelRecord>>,
+    /// Fingerprint of the complete reviewed Git closure when resolved from an accepted part fetch.
+    pub(crate) reviewed_digest: Option<String>,
 }
+impl PartialEq for ResolvedPart {
+    /// Compare definitions, not transient review digests that disappear on project reopen.
+    fn eq(&self, other: &Self) -> bool {
+        self.definition == other.definition
+            && self.symbol == other.symbol
+            && self.category == other.category
+            && self.footprints == other.footprints
+            && self.models == other.models
+    }
+}
+impl Eq for ResolvedPart {}
 impl ResolvedPart {
     /// Schematic placement and pinned electrical instances require an explicitly declared symbol.
     pub fn schematic_symbol(&self) -> Result<&Arc<SymbolDefinition>, String> {
@@ -1951,9 +2007,15 @@ impl ResolvedPart {
         value
     }
 }
-/// Fingerprint exact dependency content, so refreshing a category or footprint invalidates a pending placement.
+/// Bind pending placement to exact dependency content and, for a fetched part, its reviewed Git provenance.
 pub fn part_digest(part: &ResolvedPart) -> String {
-    format!("{:x}", Sha256::digest(part.snapshot().to_string().as_bytes()))
+    let mut hasher = Sha256::new();
+    hasher.update(part.snapshot().to_string().as_bytes());
+    if let Some(reviewed) = &part.reviewed_digest {
+        hasher.update(b"\0reviewed:");
+        hasher.update(reviewed.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 /// Manufacturer selections pin supplied specification content in addition to the generic-part closure.
 pub fn manufacturer_digest(part: &ManufacturerPart) -> String {
@@ -2049,10 +2111,7 @@ impl Catalog {
     pub(crate) async fn resolve_part_cooperative(&self, reference: &Reference, meter: &WorkMeter) -> Result<&ResolvedPart, String> {
         reference.validate()?;
         let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
-        let cache = self
-            .resolved_parts
-            .get(&key)
-            .ok_or_else(|| format!("Unavailable Part {}/{} r{}.", reference.library, reference.id, reference.revision))?;
+        let cache = self.resolved_parts.get(&key).ok_or_else(|| self.unavailable_reason(&key))?;
         if let Some(cached) = cache.get() {
             meter.charge(1).await;
             return cached.as_ref().map_err(Clone::clone);
@@ -2067,17 +2126,99 @@ impl Catalog {
         self.resolved_parts.get(&key).is_some_and(|cell| cell.get().is_some())
     }
 
-    /// Resolve only direct symbol/category/footprint dependencies, so cache initialization cannot recurse.
-    fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
+    /// Structural part validation for Git source integrity checks, independent of reviewed-fetch provenance.
+    fn resolve_part_structural(&self, reference: &Reference) -> Result<ResolvedPart, String> {
+        #[cfg(test)]
+        tests::STRUCTURAL_EVALUATIONS.set(tests::STRUCTURAL_EVALUATIONS.get() + 1);
         let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
         self.validate_part(part)
     }
 
-    async fn resolve_part_uncached_cooperative(&self, reference: &Reference, meter: &WorkMeter) -> Result<ResolvedPart, String> {
-        let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
-        self.validate_part_cooperative(part, meter).await
+    /// Reject a missing or conflicting dependency, or a winner whose provider, Git
+    /// origin, path or content digest differs from the accepted review.
+    fn check_reviewed_record(&self, dep_key: &Key, expected: &fetch_part::ReviewedRecord) -> Result<(), String> {
+        if self.conflicts.contains(dep_key) {
+            return Err(format!("Conflicting {}.", dep_key.describe()));
+        }
+        let Some((source_id, index)) = self.index.get(dep_key) else {
+            return Err(self.unavailable_reason(dep_key));
+        };
+        let source = &self.sources[source_id];
+        let item = &source.items[*index];
+        if source_id != &expected.source_id
+            || source.git.as_ref() != Some(&expected.git)
+            || item.file != expected.file
+            || *item.digest_bytes() != expected.digest
+        {
+            return Err(format!(
+                "Fetched dependency {} changed or no longer comes from reviewed Git source {}; fetch the part again.",
+                dep_key.describe(),
+                expected.source_id
+            ));
+        }
+        Ok(())
     }
 
+    /// Resolve direct dependencies without recursively initializing the part cache.
+    /// For reviewed parts, also require the symbol category, bound models and recorded
+    /// Git provenance to match before attaching the review digest.
+    fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
+        let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
+        let mut resolved = self.resolve_part_structural(reference)?;
+        // A review binds the key, even if an identical folder copy now wins the index.
+        // Project draft catalogs explicitly discard live reviews before rebuilding their index.
+        if let Some(reviewed) = self.fetched_parts.get(&key) {
+            if let Some(binding) = resolved.symbol.as_ref().and_then(|symbol| symbol.category.as_ref()) {
+                let category = self.category(&binding.definition)?;
+                binding.validate_category(&category)?;
+            }
+            for package in resolved.definition.packages.values() {
+                if let Some(model) = package.model.as_ref().and_then(|m| m.definition()) {
+                    self.exact(model, Kind::Model)?.model().ok_or("Expected a model record.")?;
+                }
+            }
+            for (dep_key, expected) in reviewed.iter() {
+                self.check_reviewed_record(dep_key, expected)?;
+            }
+            resolved.reviewed_digest = Some(fetch_part::closure_digest(reviewed));
+        }
+        Ok(resolved)
+    }
+
+    /// Charge for category and model lookups, record digests and the closure digest.
+    /// A structurally valid part still fails if a reviewed source, Git revision, path
+    /// or digest changed, just as in synchronous resolution.
+    async fn resolve_part_uncached_cooperative(&self, reference: &Reference, meter: &WorkMeter) -> Result<ResolvedPart, String> {
+        let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
+        let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
+        let mut resolved = self.validate_part_cooperative(part, meter).await?;
+        // A review binds the key, even if an identical folder copy now wins the index.
+        // Project draft catalogs explicitly discard live reviews before rebuilding their index.
+        if let Some(reviewed) = self.fetched_parts.get(&key) {
+            if let Some(binding) = resolved.symbol.as_ref().and_then(|symbol| symbol.category.as_ref()) {
+                meter.charge(1).await;
+                let category = self.category(&binding.definition)?;
+                binding.validate_category(&category)?;
+            }
+            for package in resolved.definition.packages.values() {
+                if let Some(model) = package.model.as_ref().and_then(|m| m.definition()) {
+                    meter.charge(1).await;
+                    self.exact(model, Kind::Model)?.model().ok_or("Expected a model record.")?;
+                }
+            }
+            for (dep_key, expected) in reviewed.iter() {
+                if let Some((source_id, index)) = self.index.get(dep_key) {
+                    meter.charge(self.sources[source_id].items[*index].digest_work_units()).await;
+                } else {
+                    meter.charge(1).await;
+                }
+                self.check_reviewed_record(dep_key, expected)?;
+            }
+            meter.charge(reviewed.len().max(1)).await;
+            resolved.reviewed_digest = Some(fetch_part::closure_digest(reviewed));
+        }
+        Ok(resolved)
+    }
     /// Validate an unpublished native part against loaded exact dependencies without
     /// installing it, choosing revisions or changing any project or catalog state.
     pub fn validate_part(&self, part: Arc<PartDefinition>) -> Result<ResolvedPart, String> {
@@ -2105,7 +2246,10 @@ impl Catalog {
             .filter_map(|package| package.model.as_ref()?.definition())
             .filter_map(|reference| Some((reference.clone(), self.exact(reference, Kind::Model).ok()?.model()?)))
             .collect();
-        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, models }, self)
+        super::compatibility::migration::resolved_part(
+            ResolvedPart { definition: part, symbol, category, footprints, models, reviewed_digest: None },
+            self,
+        )
     }
 
     /// Work-metered part validation: builds the symbol terminal set once and validates each package
@@ -2155,7 +2299,10 @@ impl Catalog {
             .filter_map(|package| package.model.as_ref()?.definition())
             .filter_map(|reference| Some((reference.clone(), self.exact(reference, Kind::Model).ok()?.model()?)))
             .collect();
-        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, models }, self)
+        super::compatibility::migration::resolved_part(
+            ResolvedPart { definition: part, symbol, category, footprints, models, reviewed_digest: None },
+            self,
+        )
     }
 
     /// Review package terminal-to-pad maps for a part and return naturally sorted pad/terminal
@@ -2441,9 +2588,11 @@ impl Catalog {
         self.install_inner(id, source)
     }
 
-    // A valid provider can still drop a definition needed by another registration.
-    // Compare individual consumers so a pre-existing broken reference cannot block repairs.
+    /// A valid provider can still drop a definition needed by another registration.
+    /// Compare individual consumers so a pre-existing broken reference cannot block repairs.
     fn check_git_consumers(&self, replaced: &str, candidate: &Self) -> Result<(), CommandError> {
+        let mut live = GitParts::new(self);
+        let mut staged = GitParts::new(candidate);
         for (id, peer) in &self.sources {
             if !self.source_available(id) {
                 continue;
@@ -2466,14 +2615,14 @@ impl Catalog {
                     continue;
                 }
                 if let Some(part) = item.part()
-                    && self.resolve_part(&part.reference()).is_ok()
+                    && live.part(&part.reference()).is_ok()
                 {
-                    candidate.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+                    staged.part(&part.reference()).map_err(CommandError::InvalidParams)?;
                 }
                 if let Some(record) = item.manufacturer_part()
-                    && self.manufacturer_part(&record.reference()).is_ok()
+                    && live.manufacturer(&record.reference()).is_ok()
                 {
-                    candidate.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+                    staged.manufacturer(&record.reference()).map_err(CommandError::InvalidParams)?;
                 }
             }
         }
@@ -2484,7 +2633,9 @@ impl Catalog {
     /// conflicting Git revision histories, item content or release-metadata conflicts across
     /// non-project sources, conflicting category field types, unresolvable parts or manufacturer
     /// records, and conflicting lifecycle assertions.
+    /// Share structural checks across this source's generic parts and orderable variants.
     fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
+        let mut parts = GitParts::new(self);
         // A revision can move between folders after the first folder has already dropped it.
         for (peer_id, peer) in &self.sources {
             if !std::ptr::eq(source, peer.as_ref())
@@ -2521,10 +2672,10 @@ impl Catalog {
                 return Err(CommandError::InvalidParams(format!("Conflicting type definitions for category field {id}{}.", in_source(holder))));
             }
             if let Some(part) = item.part() {
-                self.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+                parts.part(&part.reference()).map_err(CommandError::InvalidParams)?;
             }
             if let Some(record) = item.manufacturer_part() {
-                self.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+                parts.manufacturer(&record.reference()).map_err(CommandError::InvalidParams)?;
             }
         }
         if let Some((_, a)) = source.assertions.iter().find(|(_, a)| self.assertion_conflicts.contains(&a.address)) {

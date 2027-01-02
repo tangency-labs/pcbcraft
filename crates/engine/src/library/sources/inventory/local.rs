@@ -38,7 +38,7 @@ pub(crate) struct LocalLibrary {
     items: Vec<Revision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     git_pins: Vec<GitPin>,
-    // Unlike a resolved part, a standalone symbol stores only a binding, not its schema.
+    // Symbols store only a binding. Keep schemas not already carried by their resolved part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     symbol_categories: Vec<Category>,
     /// Byte counts keyed by digest for external footprint assets. Locators stay on the bodies.
@@ -68,8 +68,10 @@ impl GitPin {
         format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
     }
 
+    /// Require a valid Git origin, commit and snapshot digest, a 64-digit lowercase hex
+    /// definition digest and a native JSON path in the record kind's directory. The saved
+    /// fingerprint must bind that path, repository and digest to this exact key.
     fn valid(&self) -> bool {
-        let repo = &self.repository;
         let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
         let directory = match self.key.kind {
             Kind::Symbol => "symbols",
@@ -79,11 +81,7 @@ impl GitPin {
             Kind::ManufacturerPart => "manufacturer-parts",
             Kind::Model => "models",
         };
-        super::super::GitOrigin::valid_location(&repo.origin, &repo.folder)
-            && matches!(repo.commit.len(), 40 | 64)
-            && hex(&repo.commit)
-            && repo.snapshot_sha256.len() == 64
-            && hex(&repo.snapshot_sha256)
+        self.repository.valid()
             && self.definition_sha256.len() == 64
             && hex(&self.definition_sha256)
             && super::super::is_document_path(&self.path)
@@ -105,18 +103,45 @@ impl Catalog {
         let mut inventory = Inventory::from_project(next)?;
         let prior = before.and_then(|p| Inventory::from_project(p).ok());
         let mut categories = BTreeMap::new();
-        for component in next.components().filter(|c| c.part.is_none()) {
+        for component in next.components() {
             let Some(binding) = &component.definition.category else { continue };
             let reference = &binding.definition;
+            if component.part.as_ref().and_then(|part| part.resolved.category.as_ref()).is_some_and(|category| category.reference() == *reference) {
+                continue;
+            }
             let key = category_key(reference);
             // Reuse the project copy even offline or after its source has moved on. Never
             // attach a newly registered source to an old placement on an unrelated edit.
             let existing = inventory.item(&key).or_else(|| prior.as_ref()?.item(&key)).and_then(Item::category);
-            let unchanged = before
-                .and_then(|p| p.components.get(&component.ordinal))
-                .is_some_and(|old| old.part.is_none() && old.definition.category == component.definition.category);
-            let Some(category) = existing.or_else(|| (acquire && !unchanged).then(|| self.category(reference).ok()).flatten()) else { continue };
-            if binding.validate_category(&category).is_ok() && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
+            let unchanged =
+                before.and_then(|p| p.components.get(&component.ordinal)).is_some_and(|old| old.definition.category == component.definition.category);
+            let required = acquire && !unchanged && component.part.as_ref().is_some_and(|part| part.resolved.reviewed_digest.is_some());
+            let supplied = if acquire && !unchanged {
+                match self.category(reference) {
+                    Ok(category) => Some(category),
+                    Err(error) if required || error.starts_with("Conflicting ") => return Err(error),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if let (Some(pinned), Some(incoming)) = (&existing, &supplied)
+                && pinned != incoming
+            {
+                return Err(format!("Conflicting project definition for {}.", key.describe()));
+            }
+            let Some(category) = existing.or(supplied) else {
+                if required {
+                    return Err(format!("Missing required symbol category {}.", key.describe()));
+                }
+                continue;
+            };
+            if required {
+                binding.validate_category(&category)?;
+                inventory.insert(Definition::Category(category.clone()), component.reference())?;
+                categories.insert(key, category);
+            } else if binding.validate_category(&category).is_ok()
+                && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
             {
                 categories.insert(key, category);
             }

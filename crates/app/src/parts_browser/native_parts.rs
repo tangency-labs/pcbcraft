@@ -3,7 +3,7 @@ use super::*;
 use pcbcraft_engine::{
     library::{
         parts::ManufacturerPart,
-        sources::{Catalog, Kind, ResolvedPart},
+        sources::{Catalog, ResolvedPart},
     },
     part_instances::Selection,
 };
@@ -87,12 +87,9 @@ fn initial(part: Arc<ResolvedPart>) -> Selection {
 /// Keep other libraries' backing symbols out of their part lists.
 pub(super) fn entries(query: &str, catalog: &Catalog) -> Vec<Entry> {
     let mut entries: Vec<_> = catalog
-        .search(query, Some(Kind::Part))
+        .placement_parts(query)
         .into_iter()
-        .filter_map(|(_, item)| {
-            let part = item.part()?;
-            catalog.resolve_part(&part.reference()).ok().and_then(|part| Entry::part(Arc::new(part.clone())))
-        })
+        .filter_map(|part| catalog.resolve_part(&part.reference()).ok().and_then(|part| Entry::part(Arc::new(part.clone()))))
         .collect();
     let represented: std::collections::BTreeSet<_> =
         entries.iter().map(|entry| (entry.0.library.clone(), entry.0.id.clone(), entry.0.revision())).collect();

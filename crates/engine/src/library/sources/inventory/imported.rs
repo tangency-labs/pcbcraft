@@ -90,6 +90,10 @@ impl Inventory {
         Ok(())
     }
 
+    /// Derive generic parts and model links for imported schematic components with a
+    /// mapped footprint but no assigned part. Add a manufacturer record only when the
+    /// purchasing fields identify one and it validates against the derived part.
+    /// Skip missing footprints; propagate ID serialization, resolution and insertion errors.
     pub(super) fn imported_components(&mut self, project: &Project, library: &str) -> Result<(), String> {
         let models: BTreeMap<_, _> = self
             .entries()
@@ -160,6 +164,7 @@ impl Inventory {
                         category: None,
                         footprints: BTreeMap::from([("package".into(), fp.clone())]),
                         models: BTreeMap::new(),
+                        reviewed_digest: None,
                     }),
                 );
                 self.imported_parts.insert(part_key.clone(), ImportedPart { fields: generic_fields, models: links.clone() });

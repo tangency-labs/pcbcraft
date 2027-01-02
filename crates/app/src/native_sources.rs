@@ -3,6 +3,8 @@ use crate::PcbApp;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod connection;
 #[cfg(not(target_arch = "wasm32"))]
+mod fetch_part;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod git;
 pub(crate) mod items;
 pub(super) mod lifecycle;
@@ -90,6 +92,8 @@ pub(super) struct Sources {
     job: Option<Job>,
     #[cfg(not(target_arch = "wasm32"))]
     git: git::State,
+    #[cfg(not(target_arch = "wasm32"))]
+    fetch: fetch_part::State,
     pub(super) statuses: std::collections::BTreeMap<String, String>,
     /// Display names for sources whose first read failed before they were registered.
     pub(super) failed_names: std::collections::BTreeMap<String, String>,
@@ -225,7 +229,7 @@ impl Sources {
 
     /// Allow one folder or bundle read at a time; the number of registrations is not capped.
     pub(super) fn can_add(&self) -> bool {
-        self.job.is_none() && self.mutation.is_none()
+        !self.busy() && self.mutation.is_none()
     }
 
     /// Start exactly one folder read. The same parsed snapshot is installed by the source command
@@ -235,9 +239,12 @@ impl Sources {
         self.load_path_inner(source, path, ctx, generation, false)
     }
 
+    /// Start a folder read or reopen a cached Git snapshot unless a read, part fetch or
+    /// mutation is active. On successful spawn, keep the catalog generation, startup flag
+    /// and Git locator with the job so completion can check which request it belongs to.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_path_inner(&mut self, source: String, path: String, ctx: &egui::Context, generation: u64, startup: bool) -> Result<(), String> {
-        if self.job.is_some() || self.mutation.is_some() {
+        if !self.can_add() {
             return Err("A library read is already running".into());
         }
         let git_locator = path.starts_with(git::PREFIX).then(|| path.clone());
@@ -278,7 +285,7 @@ impl Sources {
         offer_create: bool,
         folder: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
-        if self.job.is_some() || self.mutation.is_some() {
+        if !self.can_add() {
             return Err("A library read is already running".into());
         }
         let (send, receive) = mpsc::channel();
@@ -322,7 +329,7 @@ impl Sources {
         ctx: &egui::Context,
         catalog: pcbcraft_engine::library::sources::Catalog,
     ) -> Result<(), String> {
-        if self.job.is_some() || self.mutation.is_some() {
+        if !self.can_add() {
             return Err("A library read is already running".into());
         }
         let generation = catalog.generation();
@@ -420,7 +427,13 @@ impl Sources {
         self.job.as_ref().is_some_and(|job| job.installing)
     }
 
+    /// A source job or desktop part fetch owns the read slot until polled to completion,
+    /// even after a cancellation request. Mutations are tracked separately.
     pub(super) fn busy(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fetch.running() {
+            return true;
+        }
         self.job.is_some()
     }
 
@@ -830,6 +843,11 @@ impl Sources {
             }
             false
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fetch.running() {
+            self.poll_part_fetch(ctx);
+            return;
+        }
         // The read this pass may finish, by its ticket and source.
         let finishing = self.job.as_ref().map(|job| (self.finished + 1, job.source.clone()));
         let carry_on = self.finish_read(session, ctx);

@@ -47,6 +47,7 @@ impl Inventory {
     /// catalog never acquire these sources. Keep normal conflict quarantine.
     pub fn draft_catalog(&self, registered: &Catalog) -> Catalog {
         let mut catalog = registered.clone();
+        catalog.fetched_parts.clear();
         if catalog.registered_index.is_none() {
             catalog.registered_index = Some(std::mem::take(&mut catalog.index));
         }
@@ -123,11 +124,12 @@ impl Inventory {
                 if let Some(manufacturer) = &selection.manufacturer {
                     inventory.insert_cooperative(Definition::ManufacturerPart(manufacturer.clone()), used_by, meter).await?;
                 }
-            } else if let Some(binding) = &component.definition.category
+            }
+            if let Some(binding) = &component.definition.category
                 && let Some(category) = categories.get(&binding.definition)
                 && binding.validate_category(category).is_ok()
             {
-                inventory.insert(Definition::Category(category.clone()), used_by)?;
+                inventory.insert_cooperative(Definition::Category(category.clone()), used_by, meter).await?;
             }
         }
         for (assignments, definitions) in [

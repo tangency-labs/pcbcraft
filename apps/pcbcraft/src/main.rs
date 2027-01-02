@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
-use pcbcraft_app::{PcbApp, desktop_window_chrome, diagnostics::Level};
+use pcbcraft_app::{PcbApp, STORAGE_NAME, desktop_window_chrome, diagnostics::Level};
 
 const USAGE: &str = "Usage: pcbcraft [--log-level LEVEL] [--log-file LEVEL] [--live-mcp-connection-file FILE] [PROJECT]";
 
@@ -50,10 +50,6 @@ fn startup_options<I: IntoIterator<Item = OsString>>(args: I) -> Result<Startup,
 fn surface_config(macos: bool) -> eframe::egui_wgpu::SurfaceConfig {
     if macos { eframe::egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT } else { eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY }
 }
-
-/// The name eframe has always stored settings under. Settings stay in this folder now that the
-/// window carries the desktop [`pcbcraft_app::APP_ID`], which eframe would otherwise use.
-const STORAGE_NAME: &str = "PCBCraft";
 
 /// Configure the desktop window size, app ID, icon, app-owned title bar and renderer surface.
 ///

@@ -30,6 +30,9 @@ pub struct Snapshot {
     pub commit: String,
     object: String,
     digest: String,
+    // Only revisions no longer in the pinned tree need independent storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained: Option<GitHistory>,
 }
 
 /// Only explicit fully qualified heads or tags are accepted.
@@ -98,6 +101,57 @@ impl Snapshot {
     /// so background save verification can abort cooperatively without blocking cancellation.
     pub fn reopen_cancellable(&self, cache: &Path, cancel: &AtomicBool) -> Result<NativeSource, String> {
         self.read_cache_checked(cache, Some(cancel)).map(|(source, _)| source)
+    }
+
+    /// Keep the desktop locator small. Store removed addresses separately from disposable
+    /// documents, under the digest of the complete snapshot they must reproduce.
+    pub fn store_retained(&mut self, directory: &Path) -> Result<(), String> {
+        let Some(history) = &self.retained else { return Ok(()) };
+        let path = self.history_path(directory)?;
+        fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut file, history).map_err(|e| e.to_string())?;
+        file.persist(path).map_err(|e| e.to_string())?;
+        self.retained = None;
+        Ok(())
+    }
+
+    /// Use the snapshot digest as the history filename only if it is 64 hex digits.
+    fn history_path(&self, directory: &Path) -> Result<std::path::PathBuf, String> {
+        if self.digest.len() != 64 || !oid(&self.digest) {
+            return Err("Invalid Git registration".into());
+        }
+        Ok(directory.join(&self.digest))
+    }
+
+    /// Explicit desktop acquisition only. Never follow a branch when rebuilding a missing
+    /// cache entry, and never repair an edited cache or discard prior revision history.
+    /// Recover desktop history only on a cache miss; the complete digest still has to match.
+    pub fn fetch_exact(&self, cache: &Path, cancel: &AtomicBool, directory: Option<&Path>) -> Result<NativeSource, String> {
+        match self.reopen_cancellable(cache, cancel) {
+            Ok(source) => return Ok(source),
+            Err(error)
+                if error == "Git snapshot unavailable"
+                    && cache.join(&self.digest).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let mut pin = self.clone();
+        if pin.retained.is_none()
+            && let Some(directory) = directory
+        {
+            let path = self.history_path(directory)?;
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_file() && meta.len() <= (MAX_SOURCE_BYTES * 2) as u64 => {
+                    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+                    let reader = std::io::BufReader::new(file.take((MAX_SOURCE_BYTES * 2) as u64));
+                    pin.retained = Some(serde_json::from_reader(reader).map_err(|e| e.to_string())?);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("Invalid retained Git history".into()),
+            }
+        }
+        let (source, _) = acquire(cache, self.selection.clone(), None, cancel, |_| {}, &mut None, Some(&pin))?;
+        Ok(source)
     }
 
     /// Read, hash-verify, decode and history-check a cached snapshot file, optionally aborting on
@@ -365,6 +419,23 @@ pub fn fetch_with_cache_status(
     progress: impl Fn(&str),
     previous_cache_verified: &mut Option<bool>,
 ) -> Result<(NativeSource, Snapshot), String> {
+    acquire(cache, selection, previous, cancel, progress, previous_cache_verified, None)
+}
+
+/// Follow the selected ref for a new connection or a refresh from `previous`.
+/// With `exact`, fetch the saved commit and require the rebuilt records and history
+/// to match its digest. `previous_cache_verified` starts unset, becomes true on a
+/// verified prior cache and turns false on a non-cancelled failure checking that
+/// cache. Transport failures alone do not invalidate a verified cache.
+fn acquire(
+    cache: &Path,
+    selection: Selection,
+    previous: Option<&Snapshot>,
+    cancel: &AtomicBool,
+    progress: impl Fn(&str),
+    previous_cache_verified: &mut Option<bool>,
+    exact: Option<&Snapshot>,
+) -> Result<(NativeSource, Snapshot), String> {
     *previous_cache_verified = None;
     selection.validate()?;
     progress("Checking Git cache");
@@ -400,13 +471,16 @@ pub fn fetch_with_cache_status(
             "--depth=128",
             "--",
             &selection.origin,
-            &format!("{}:refs/pcbcraft/selected", selection.reference),
+            &format!("{}:refs/pcbcraft/selected", exact.map_or(&selection.reference, |pin| &pin.commit)),
         ],
         1024,
     )?;
     git.check_pack()?;
     let object = git.resolve("refs/pcbcraft/selected")?;
     let commit = git.resolve("refs/pcbcraft/selected^{commit}")?;
+    if exact.is_some_and(|pin| pin.commit != commit) {
+        return Err("The repository did not return the saved Git commit".into());
+    }
     if let Some(last) = previous {
         if last.selection.origin != selection.origin || last.selection.folder != selection.folder || last.selection.reference != selection.reference {
             return Err("Git selection changed".into());
@@ -458,7 +532,7 @@ pub fn fetch_with_cache_status(
         }
         docs.insert(path.to_owned(), String::from_utf8(bytes).map_err(|_| "Invalid UTF-8 record")?);
     }
-    let mut snapshot = Snapshot { selection, commit, object, digest: String::new() };
+    let mut snapshot = Snapshot { selection, commit, object, digest: String::new(), retained: None };
     let mut source = snapshot.decode(&docs)?;
     let history = if let Some((old, history)) = old {
         if old.library() != source.library() {
@@ -466,14 +540,20 @@ pub fn fetch_with_cache_status(
         }
         history
     } else {
-        GitHistory::default()
+        exact.and_then(|pin| pin.retained.clone()).unwrap_or_default()
     };
     let cached = Cached { documents: docs, history: source.extend_git_history(history)?.clone() };
+    if previous.is_some() {
+        snapshot.retained = source.retained_git_history();
+    }
     let bytes = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_SOURCE_BYTES * 2 {
         return Err("Git snapshot exceeds cache limit".into());
     }
     snapshot.digest = format!("{:x}", Sha256::digest(&bytes));
+    if exact.is_some_and(|pin| !pin.same_file(&snapshot)) {
+        return Err("Cannot reproduce saved Git records and revision history; restore the original cache".into());
+    }
     git.checkpoint()?;
     let mut file = tempfile::NamedTempFile::new_in(cache).map_err(|e| e.to_string())?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;

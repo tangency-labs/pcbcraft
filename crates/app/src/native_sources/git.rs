@@ -23,7 +23,7 @@ pub(super) enum WorkerMode {
 pub(crate) struct State {
     pub(super) retry_generation: Option<u64>,
     pub(super) picker_busy: Arc<AtomicBool>,
-    lease: Option<CacheLease>,
+    pub(super) lease: Option<CacheLease>,
     protected: Vec<Snapshot>,
     pub(super) staged_preview: Option<Snapshot>,
     skip_cleanup: bool,
@@ -140,19 +140,29 @@ impl Drop for CacheLock {
 #[derive(Clone, Debug)]
 pub struct CacheLease {
     _active: Arc<CacheLock>,
-    root: std::path::PathBuf,
+    pub(super) root: std::path::PathBuf,
+    pub(super) history: Option<std::path::PathBuf>,
 }
 
 impl CacheLease {
+    /// Keep retained revisions outside the cache when the app has an absolute storage path.
+    pub(super) fn history_dir() -> Option<std::path::PathBuf> {
+        eframe::storage_dir(crate::STORAGE_NAME).filter(|path| path.is_absolute()).map(|path| path.join("git-history"))
+    }
+
     /// Coordinate all desktop instances sharing the personal Git cache.
     pub fn acquire() -> Option<Self> {
-        Self::open(cache().ok()?).ok()
+        let mut lease = Self::open(cache().ok()?).ok()?;
+        lease.history = Self::history_dir();
+        Some(lease)
     }
 
     fn file(path: std::path::PathBuf) -> std::io::Result<std::fs::File> {
         std::fs::File::options().read(true).write(true).create(true).truncate(false).open(path)
     }
 
+    /// Take a shared cache lease without choosing a history directory. Record overlap
+    /// to suppress cleanup and propagate errors creating or locking the cache files.
     pub(crate) fn open(root: std::path::PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&root)?;
         let gate = Self::file(root.join("cleanup.lock"))?;
@@ -171,7 +181,7 @@ impl CacheLease {
             Self::file(overlap)?;
         }
         active.lock_shared()?;
-        Ok(Self { _active: Arc::new(CacheLock(active)), root })
+        Ok(Self { _active: Arc::new(CacheLock(active)), root, history: None })
     }
 
     pub(super) fn prune(&self, roots: &[Snapshot], cancel: &AtomicBool) {
@@ -250,6 +260,8 @@ impl Sources {
         self.git.cache_unverified.contains(source)
     }
 
+    /// Report Git source statuses (up to 512 characters each) and current progress,
+    /// including a part fetch when there is no connection worker stage to show.
     pub(crate) fn git_status(&self) -> serde_json::Value {
         let active = self.git.active.as_ref();
         let ids = self
@@ -261,15 +273,27 @@ impl Sources {
             .chain(active.and(self.job.as_ref()).map(|job| &job.source));
         let sources: std::collections::BTreeMap<_, _> =
             ids.filter_map(|id| self.statuses.get(id).map(|text| (id, text.chars().take(512).collect::<String>()))).collect();
-        json!({"progress":active.and_then(|p|p.stage.lock().ok().map(|s|s.clone())), "sources":sources})
+        let progress = active
+            .and_then(|p| p.stage.lock().ok().map(|s| s.clone()))
+            .or_else(|| self.fetch.running().then(|| "Fetching part dependencies".to_owned()));
+        json!({"progress":progress, "sources":sources})
     }
 
+    /// Request cancellation of the part fetch or connection worker. Return an error
+    /// if neither is active; success signals the worker but does not wait for it.
     pub(crate) fn cancel_git(&self) -> Result<(), String> {
+        if self.fetch.cancel() {
+            return Ok(());
+        }
         let progress = self.git.active.as_ref().ok_or("No Git operation is running")?;
         progress.cancelled.store(true, Ordering::Relaxed);
         Ok(())
     }
 
+    /// Start a direct or preview fetch for a valid selection with an idle read slot
+    /// and cache lease. When a history directory is configured, the worker must save
+    /// retained revisions there before returning a locator. Fetch, storage or locator
+    /// size errors go to the job without changing the registration.
     #[allow(clippy::too_many_arguments)]
     fn spawn_git_worker(
         &mut self,
@@ -311,7 +335,10 @@ impl Sources {
                     },
                     &mut cache_verified,
                 )
-                .and_then(|(parsed, snapshot)| {
+                .and_then(|(parsed, mut snapshot)| {
+                    if let Some(directory) = &lease.history {
+                        snapshot.store_retained(directory)?;
+                    }
                     let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).map_err(|e| e.to_string())?);
                     if locator.len() > MAX_PATH_BYTES {
                         return Err(PATH_LIMIT_MESSAGE.into());
@@ -551,10 +578,12 @@ impl PcbApp {
         Ok(source_id)
     }
 
+    /// Show part acquisition and connection progress controls outside the Add connection dialog.
     pub(crate) fn git_panel(&mut self, ui: &mut egui::Ui) {
         if matches!(self.dialog, crate::Dialog::AddConnection(_)) {
             return;
         }
+        self.part_fetch_panel(ui);
         if let Some(active) = &self.library_sources.git.active {
             let cancelling = active.cancelled.load(Ordering::Relaxed);
             ui.horizontal(|ui| {
