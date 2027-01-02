@@ -618,12 +618,13 @@ terminals may carry names.
 | **Symbol-only with a footprint** | Allowed only when the appended unit introduces no new terminals (for example, another appearance of existing terminals). Appended terminals are refused, naming the unmapped terminal(s). |
 
 A footprint placed directly on the board counts even without a separate assignment,
-including a two-pad marker. If a native part has such a placement but no selected
-package, choose a package before adopting new terminals. The update cannot infer a
-package mapping from the placement. If the native part's footprint is already placed
-but the board has no accepted baseline, open **Update PCB** and choose
-**Use current state** before previewing the new mapping. After adoption, use
-**Update PCB** again to apply the mapping to the board.
+including a two-pad marker. If a native part already has a placed footprint and the
+board has no accepted baseline, open **Update PCB** and choose **Use current state**
+first so the baseline captures the existing placement (including a two-pad marker);
+selecting a different physical package or previewing a new mapping without a baseline
+is refused. If the native part has no selected package, choose one before adopting
+new terminals—the update cannot infer a package mapping from the placement. After
+adoption, use **Update PCB** again to apply the new mapping to the board.
 
 If adding a terminal would break a compatible assembly variant substitution,
 Preview names the variant and the missing terminal. To adopt the update, clear

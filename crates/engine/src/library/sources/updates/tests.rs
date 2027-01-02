@@ -2061,9 +2061,16 @@ fn adoption_appends_a_unit_and_terminal_to_a_native_part_and_maps_unconnected_pa
 }
 
 /// A direct placement cannot inherit a mapping from an unselected package. Another instance
-/// with neither a placement nor a package can still adopt the fully mapped revision.
+/// with neither a placement nor a package can still adopt the fully mapped revision. When the
+/// board has no accepted baseline, initializing it with Use current state captures the direct
+/// placement (including a two-pad marker) before selecting a package and adopting the revision.
 #[test]
 fn adoption_checks_direct_footprints_before_adding_native_terminals() {
+    use crate::{
+        board::update::{APPLY_UPDATE, INITIALIZE_BASELINE, PREVIEW_UPDATE},
+        part_instances::SET_PART,
+    };
+
     for definition in ["generic-through-hole-2", "resistor-0402"] {
         let (mut session, documents, symbol, part, instances) = multipackage_part_fixture(true, 2, None);
         place_direct_footprint(&mut session, definition);
@@ -2071,12 +2078,44 @@ fn adoption_checks_direct_footprints_before_adding_native_terminals() {
         let state = AdoptionState::capture(&session);
         let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("adds terminal 3") && message.contains("Choose a package first"), "{definition}: {message}");
+        assert!(
+            message.contains("adds terminal 3") && message.contains("Use current state") && message.contains("choose a package"),
+            "{definition}: {message}"
+        );
         state.assert_unchanged(&session);
 
         let changes = adopt(&mut session, &instances[1..]);
         assert_eq!(changes[0]["added_terminals"], json!(["3"]));
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+        // Full recovery for a single placed native part with no package or baseline:
+        // selecting a different physical package first is refused until the baseline is initialized.
+        let (mut session, documents, symbol, part, instances) = multipackage_part_fixture(true, 1, None);
+        place_direct_footprint(&mut session, definition);
+        load_mapped_revision(&mut session, documents, symbol, part);
+        let select_err =
+            session.apply(SET_PART, &json!({"component": instances[0], "package": "soic", "expected_revision": session.revision()})).unwrap_err();
+        assert!(select_err.to_string().contains("requires a reviewed board update"), "{definition}: {select_err}");
+
+        session.apply(INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+        let err = session.execute(PREVIEW_ADOPTION, &json!({"instances": instances, "expected_revision": session.revision()})).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("adds terminal 3") && msg.contains("Choose a package first.") && !msg.contains("Use current state"),
+            "{definition}: {msg}"
+        );
+
+        session.apply(SET_PART, &json!({"component": instances[0], "package": "soic", "expected_revision": session.revision()})).unwrap();
+        let adopted = adopt(&mut session, &instances);
+        assert_eq!(adopted[0]["added_terminals"], json!(["3"]));
+        let update = session.execute(PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap()["board_update_preview"].clone();
+        session.apply(APPLY_UPDATE, &json!({"plan_token": update["plan_token"], "expected_revision": session.revision()})).unwrap();
+        let reconciled = session.snapshot().unwrap();
+        assert_eq!(reconciled.board.footprints()[0].definition, "pkg3");
+        assert_eq!(reconciled.board.footprints()[0].mapping.as_ref().unwrap()["3"].pads(), ["3"]);
+        assert!(reconciled.board.footprints()[0].unconnected_pads.is_empty());
+        let saved = encode_documents(reconciled).unwrap();
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     }
 }
