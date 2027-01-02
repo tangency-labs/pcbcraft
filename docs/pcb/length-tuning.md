@@ -1,7 +1,7 @@
 # Length tuning
 
 `pcb.tune_track_length` lengthens one net by replacing one straight track segment with a
-meander: rectangular bumps with 45° corners. It is the first single-ended tuning slice of
+meander: bumps that end in half circles, or rectangular ones with 45° corners. It is the first single-ended tuning slice of
 [#85](https://github.com/tangency-labs/pcbcraft/issues/85). To lengthen a differential pair,
 meander both of its tracks together with [`pcb.tune_pair_length`](#differential-pairs). The
 edit goes through
@@ -44,7 +44,8 @@ commands from the canvas.
     [length-matching group](../formats/matching-groups.md) to the group's target. See
     [Tuning to a matching group](#tuning-to-a-matching-group).
 - `amplitude_max_nm` (required) and `amplitude_min_nm` bound the bump height, from the
-  segment's centerline to the bump top's centerline.
+  segment's centerline to the bump top's centerline. Chamfered bumps have a least height, see
+  [Geometry](#geometry). Round bumps can be as low as 10 µm.
 - `at_most: true`, with `add_length_nm` only, makes the length a cap: the meander adds the most
   it can up to that length instead of being refused. Where the segment (or the `from_nm` to
   `to_nm` range) cannot hold it within `amplitude_max_nm`, that is as many bumps as fit, each
@@ -52,15 +53,23 @@ commands from the canvas.
   count at full height. The report's `requested_added_nm` is then that capped length. With a target or a group it is
   refused, since they set the length; the command's parameter schema says so too, and
   `at_most: false` is accepted with every form.
-- `layout` is `spread` (default) or `packed`; see [Geometry](#geometry).
+- `layout` is `spread` (default), `packed` or `fit`, which `near_nm` goes with; see [Geometry](#geometry).
 - `spacing_nm` is the edge-to-edge gap between parallel parts of the meander. Omitted, it is
   the larger of the clearance the rules require between the track's net and itself and three
   track widths. Legs only one clearance apart couple to each other, so a signal partly
   crosses between them and the meander adds less delay than its length suggests. Three widths
   is a common rule of thumb against that, not a guarantee; check critical nets with a field
   solver or simulation. An explicit `spacing_nm` always wins.
-- `chamfer_nm` is the length of each 45° corner cut along the two legs it joins, from 1 nm to
+- `corners` is `chamfer` (default) for rectangular bumps with 45° corners, or `round` for bumps
+  that end in half circles; see [Geometry](#geometry). The canvas tool uses `round`. A board with
+  saved teardrops takes no `round` bumps, and its canvas takes no tools until the teardrops are
+  removed, so there only the commands tune, with `chamfer`.
+- `chamfer_nm`, with `corners: "chamfer"` only, is the length of each 45° corner cut along the two legs it joins, from 1 nm to
   half of width plus spacing. Omitted, it is half.
+- `bump_pitch_nm` is the distance from one bump to the next along the segment. With it the bumps
+  are placed that far apart in the middle of the segment or range, in either layout. Less than the
+  width and spacing allow, twice the reply's `pitch_nm`, is refused with the least that works.
+  Omitted, packed bumps are that close and spread ones are spaced evenly.
 - `side` is `left` (default), `right`, or `both` (alternating, starting left). Left and
   right are as seen looking along the segment from its start point to its end point on
   screen, board from the top, with y growing down. For example, a segment from (0, 0) to
@@ -71,9 +80,8 @@ commands from the canvas.
 - `from_nm` and `to_nm` are distances along the segment, measured from its start point, that
   every bump must lie between, for example to keep a meander away from a crowded stretch.
   Omitted, they are 0 and the segment's length. They need `0 <= from_nm < to_nm <=` the
-  segment's length. The straight lead-in of one pitch at each end of the segment still
-  applies, so bumps use from the larger of `from_nm` and one pitch to the smaller of `to_nm`
-  and the length less one pitch.
+  segment's length. The straight track kept at each end of the segment (see [Geometry](#geometry)) still
+  applies, so the bumps use the part of the range that lies between those two pieces.
 - `dry_run` plans, checks and reports without editing.
 
 ## Tuning to a matching group
@@ -145,13 +153,27 @@ before the meander is planned, so the first refusal names the most basic problem
 
 ## Geometry
 
-Each bump rises perpendicular to the segment, runs across its top and returns to the line.
+With `corners: "round"`, each bump rises perpendicular to the segment and turns back in a half
+circle whose diameter is the pitch: the width plus the spacing, centerline to centerline. So
+`spacing_nm` alone sets the curves, and no corner radius is involved. A quarter circle of the
+same radius `r` leads in and out, and neighbouring bumps one pitch apart on the same side join
+in the same half circle. One bump adds `2A − 4r(2 − π/2)` and takes two pitches of track.
+A bump lower than one pitch has no room for the half circle and becomes a wave: arcs of the same
+radius that turn by less than a quarter circle, `t` with `cos t = 1 − A/2r`. It adds `4r(t − sin t)` and
+takes `4r sin t` of track. Without `amplitude_min_nm` the command prefers bumps of at least one pitch
+and uses lower ones where the length or `amplitude_max_nm` calls for them. The arcs become circular tracks in the same undo step. An odd pitch is rounded up a nanometre, so the spacing
+is never undercut. A board with teardrops refuses `round`, as every arc edit does.
+
+With `corners: "chamfer"`, each bump rises perpendicular to the segment, runs across its top and returns to the line.
 With amplitude `A` and corner cut `c`, one bump adds `2A − 4c(2 − √2)`: two legs of `A`, less
 what four 45° cuts save over square corners. Neighbouring legs are one pitch plus two corner
 cuts apart, centerline to centerline, where the pitch is the width plus the spacing. The
 amplitude is at least one pitch plus one corner cut. Together these keep every part of the
 meander at least the spacing, edge to edge, from any part more than two segments away along
-it. At least one pitch of straight track stays at each end of the segment, and every bump lies
+it. At least one pitch of straight track stays at each end of the segment. Round bumps keep only
+what the copper joined there calls for, at most one pitch: nothing where the route goes straight on
+or bends away from the bumps, and at a pad, a via or a bend toward the bumps enough for the nearest
+leg to stay the spacing away from it. A track without a net always keeps one pitch. Every bump lies
 within `from_nm` to `to_nm` when they are given.
 
 With `layout: "spread"` (the default) the command uses the most equal bumps the segment
@@ -163,6 +185,16 @@ equal gap would be less than one pitch, the bumps are placed as in the packed la
 one pitch apart, centred in the segment or range, so the gaps at the ends differ from the gap
 between bumps. Bumps are never closer together than in the packed layout. With `layout: "packed"` it uses the fewest bumps that reach the length
 within `amplitude_max_nm` and packs them at the minimum gap in the middle of the segment or range.
+
+With `layout: "fit"` the command finds the height and the place itself. It packs the bumps as above
+at each height that adds exactly the length, from half circles (for a pair or `corners: "chamfer"`,
+bumps two corner cuts high) upwards to `amplitude_max_nm`, then at lower ones. At each height it
+centres the bumps on `near_nm`, a distance along the segment from its start (for a pair, along the
+positive track; by default the middle), or as close to it as they fit, and moves them along the
+segment both ways, in steps of a pitch or a fortieth of the free length. It takes the first that
+clears other copper and the board edge. If none does, the refusal is that of the lowest bumps at the
+first place. `near_nm` goes with `fit` only. `fit` needs an exact length, so it does not go with `at_most`.
+
 Heights are whole nanometres and differ by at most 1 nm, so on a horizontal or vertical
 segment the added length is within 1 nm of the request. At other angles each vertex is
 rounded to the nanometre grid; the result stays well within 1 µm. A path holds at most 256
@@ -211,12 +243,16 @@ The reply carries `revision` and `tune_track_length`:
 - `track`, `track_source` (`request`, or `longest_path_segment` for a path member's default
   segment), `side`, `dry_run`, and `segment` with the tuned segment's `start` and `end`;
 - `layout`, `bumps`, `amplitude_nm` (`min`, `max`), `pitch_nm` (leg to leg within a bump),
-  `chamfer_nm`, `spacing_nm` and `spacing_from` (`clearance_rule`, `three_widths` or
+  `bump_pitch_nm` (bump to bump, `null` for one bump),
+  `spacing_nm` and `spacing_from` (`clearance_rule`, `three_widths` or
   `spacing_nm`);
 - `segment_length_nm`, `from_nm` and `to_nm` (the range used; defaults filled in),
   `requested_added_nm`, `added_nm` and `error_nm` (added minus
   requested);
-- `points`, the new path from the segment's start to its end, as the replacement places it;
+- `corners`, with `chamfer_nm` for `chamfer` and `radius_nm` for `round`, the other being `null`;
+- `points`, the new path from the segment's start to its end, as the replacement places it, and
+  `arcs`, its curved pieces: `{"segment", "center", "direction"}` makes the piece from the point
+  at `segment` (counting from 0) to the next one a circular arc. The other pieces are straight;
 - `length`, for a `target_length_nm` or `group` request: `scope` (`net`, `path` or
   `group_member`), `before_nm`, `target_nm`, `after_nm` and `error_nm` (after minus target);
   for a group also `matching_group` with `group`, `member`, `basis` (`longest_member` or
@@ -258,9 +294,10 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
   - `group` with `member`: the pair's own `{"kind": "pair", "pair": <uuid>}` member of that
     group, tuned to the group's target with the same checks and refusals as
     [a net or path member](#tuning-to-a-matching-group).
-- `amplitude_max_nm`, `amplitude_min_nm`, `at_most`, `chamfer_nm` and `layout` work as for one
+- `amplitude_max_nm`, `amplitude_min_nm`, `at_most`, `corners`, `chamfer_nm`, `layout` and `near_nm` work as for one
   track, on the pair's centerline and its side-by-side stretch. The pair counts as one track as wide as its copper, two widths plus the
-  gap, so the minimum amplitude is that width plus the spacing plus one corner cut.
+  gap, so the minimum amplitude of chamfered bumps is that width plus the spacing plus one corner cut,
+  and the half circle of a round bump is that width plus the spacing across, on the centerline.
 - `spacing_nm` is the edge-to-edge gap between neighbouring legs of the meander, from the outer
   track of one leg to the outer track of the next, which are always tracks of the same net.
   Omitted, it is the larger, over the pair's two nets, of the clearance rule between the net and
@@ -271,7 +308,9 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
 
 The meander is planned on the centerline between the two tracks. Each track follows it at half
 the pitch to its side, with every corner at the mitre point of its two offset lines, so the
-inner and the outer track of each 45° corner stay exactly one pitch apart. Offset vertices
+inner and the outer track of each 45° corner stay exactly one pitch apart. With `corners: "round"`
+both tracks follow the centerline's arcs around the same centers, one with a larger and one with a
+smaller radius; the inner radius is half the track width plus half the spacing. Offset vertices
 round to whole nanometres away from the centerline. Where rounding at other angles would still
 tilt a segment toward the other track, the negative track moves out a whole nanometre at a time,
 so the two tracks are never closer, centre to centre, than the original tracks' distance rounded
@@ -287,10 +326,10 @@ the overlap is wrong; a side-by-side stretch too short for one bump is named as 
 and prefixed by the track it would reach from.
 
 The reply carries `revision` and `tune_pair_length`: `pair`, `name`, `layer`, `width_nm`,
-`gap_nm`, `side`, `layout`, `bumps`, `amplitude_nm`, `pitch_nm`, `chamfer_nm`, `spacing_nm`,
+`gap_nm`, `side`, `layout`, `bumps`, `amplitude_nm`, `pitch_nm`, `bump_pitch_nm`, `corners`, `chamfer_nm` or `radius_nm` (the centerline's), `spacing_nm`,
 `spacing_from`, the meandered `run` on the centerline (`start`, `end`, `length_nm`),
 `requested_added_nm`, `added_nm` (the mean of both tracks) and `error_nm`, `positive` and
-`negative` with each `track`, its `added_nm` and its new path as `points`, `skew_added_nm` (positive minus negative), and
+`negative` with each `track`, its `added_nm` and its new path as `points` and `arcs`, `skew_added_nm` (positive minus negative), and
 `length` for a target or group: `scope` (`pair` or `group_member`), the mean's `before_nm`,
 `target_nm`, `after_nm` and `error_nm`, each side's `before_nm` and `after_nm`, and `skew_nm`
 `before` and `after`, with `matching_group` for a group. The mean's `after_nm` is the mean of
@@ -320,9 +359,11 @@ gets, in one undo step.
    is tuned by itself, as for skew matching within the pair. The target stays, whatever the
    pointer passes over, until the meander is placed, **Esc** lets it go or another layer becomes
    active.
-2. Move along the track and to one side of it. The meander is previewed on that side. Its
-   height is the pointer's distance from the track (for a pair, from its centerline), in steps
-   of 10 µm, up to what the target needs.
+2. Point to one side of the track. The meander is previewed on that side; within a track width of
+   the track it stays on the side it was on. Tuned to a matching group, it sits where
+   you point along the track, or slides to the nearest place that is free, and takes the height that
+   reaches the target there, however far from the track the pointer is. Without a group its height is the pointer's distance from the track (for a pair, from
+   its centerline), in steps of 10 µm.
    The preview takes the place of the straight track it replaces.
 3. Click to add it, as one undo step. The meander placed is the one for the pointer's position
    at the click, once its check has passed; while that check runs, a meander previewed for an
@@ -333,32 +374,37 @@ A label at the pointer shows the net or pair, its length before and after, and w
 the target, for example `RXD2 41.20 → 46.20 mm` and `group RX 0.00 mm left` (or `over`, past
 the target). If the meander does not fit, the label gives the reason in red, lengths in the
 display unit, such as the track that is too close, and no meander is previewed; a click does
-nothing. Common reasons say what to do: move further out for taller bumps, lower the spacing,
+nothing. The last meander or reason stays while a newer position is planned. Common reasons say what to do: move further out for taller bumps, lower the spacing,
 or tune a longer stretch. The status bar shows the same text in place of the tool's prompt. Long reasons wrap beside the
 pointer inside the canvas.
 
 - **Target.** When the net or pair is a member of a
   [matching group](../formats/matching-groups.md), the group's target sets the length: the tool
-  sends `group` and `member` with `layout: "packed"`, so the bumps are as high as the pointer
-  allows. When it is in several groups, **G** (or **Next matching group** in the canvas menu)
+  sends `group` and `member` with `layout: "fit"` and the pointer's place along the track as `near_nm`. When it is in several groups, **G** (or **Next matching group** in the canvas menu)
   switches between them. Signal-path members are not offered; tune them with the command.
   Otherwise the meander fills the segment with bumps of the pointer's height (`add_length_nm`
   with `at_most`), and the label shows the length added, such as `CLK +5.00 mm`.
+  A last line gives the bumps' height and, with several, their pitch.
 - **Options**, in the ribbon in place of the track and via sizes, under **Layer & tuning**:
   **Spacing**, the meander's
-  `spacing_nm` (**Auto** follows the rules as the command's default does), and **Bumps**, on
+  `spacing_nm` (**Auto** follows the rules as the command's default does); **Min height**, the least a bump may
+  have, also with the pointer closer to the track (`amplitude_min_nm`); **Max height**, which
+  no bump exceeds however far out the pointer is (**Auto** is 20 mm for a group's target and has no
+  limit otherwise); **Pitch**, the distance
+  from one bump to the next (`bump_pitch_nm`); and **Bumps**, on
   **One side** (the pointer's) or alternating on **Both sides**.
 
 Each preview is a `dry_run` on the view's copper worker, and the click submits the same request
 with `expected_revision`, as the pair tool does; an edit made since the preview refuses it. The
 tool and its options are live MCP targets: `toolbar:Route:menu:Tune length`,
-`routing_size:{view}:tune_spacing`, `routing_size:{view}:tune_sides` with its rows
+`routing_size:{view}:tune_spacing`, `…:tune_min_height`, `…:tune_max_height`, `…:tune_pitch`,
+`routing_size:{view}:tune_sides` with its rows
 `…:tune_sides:one` and `…:tune_sides:both`, and the `canvas_menu:{view}:route_tune:…` rows.
 `inspect_editor` reports the armed tool as `board.route_tool: "tune"`.
 
 ## Not yet
 
-Rounded (arc) corners in the meander wait for curved copper in replacements. Tuning several
+Tuning several
 segments at once, skew tuning within a pair, editing or removing a meander afterwards, and
 crosstalk rules between a meander and other signals are later slices. Matching a signal path by
 delay, including package pin delays, rather than by length is also later work.

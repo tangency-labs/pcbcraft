@@ -438,6 +438,40 @@ fn bumps_on_both_sides_packed_keep_the_gap() {
     check_tuned(&f.s, &reply, original, 5);
 }
 
+/// The `fit` layout moves a pair's bump past a track that stands below the middle of the run, to the
+/// side nearest `near_nm`, and both tracks still keep their ends, the gap and the skew. The packed
+/// layout, which stays in the middle, is refused there.
+#[test]
+fn the_fit_layout_moves_a_pairs_bump_past_an_obstacle() {
+    let (mut f, tracks) = routed();
+    draw(&mut f, &[p(15 * MM, 6_800_000), p(15 * MM, 12 * MM)]);
+    let asked = |extra: Value| {
+        let mut params = tuning(f.pair, tracks, json!({"add_length_nm":2_200_000,"amplitude_max_nm":20 * MM}));
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        params
+    };
+    let (packed, middle) = (asked(json!({"layout":"packed"})), asked(json!({"layout":"fit"})));
+    let ends = [0, 16 * MM].map(|near| asked(json!({"layout":"fit","near_nm":near})));
+    let capped = asked(json!({"layout":"fit","at_most":true}));
+    assert!(tune(&mut f.s, packed).unwrap_err().to_string().contains("clearance"));
+    assert!(tune(&mut f.s, capped).unwrap_err().to_string().contains("layout fit needs the exact length"));
+    let original = [(p(7 * MM, 5_800_000), p(23 * MM, 5_800_000)), (p(7 * MM, 6_200_000), p(23 * MM, 6_200_000))];
+    let mut centre = |params: Value| {
+        let reply = tune(&mut f.s, params).unwrap();
+        let report = &reply["tune_pair_length"];
+        assert!(report["error_nm"].as_i64().unwrap().abs() <= 1_000, "{report:#}");
+        check_tuned(&f.s, &reply, original, 5);
+        let points: Vec<Point> = serde_json::from_value(report["negative"]["points"].clone()).unwrap();
+        let off: Vec<i64> = points.iter().filter(|point| point.y_nm > 7 * MM).map(|point| point.x_nm).collect();
+        f.s.apply("edit.undo", &json!({})).unwrap();
+        (off.iter().min().unwrap() + off.iter().max().unwrap()) / 2
+    };
+    let middle = centre(middle);
+    let [start, end] = ends.map(&mut centre);
+    assert!(start < 11 * MM && end > 19 * MM, "{start} {end}");
+    assert!((middle - 15 * MM).abs() < (start - 15 * MM).abs().min((end - 15 * MM).abs()), "{middle} is beside the obstacle");
+}
+
 /// A positive-net spur meeting the positive track where its first bump leaves the line stays,
 /// although that bump crosses the old negative track: both old tracks leave the probe before
 /// it combines the nets it touches, so the spur is not taken for a short to the negative net.
@@ -583,6 +617,100 @@ fn a_reversed_partly_overlapping_negative_track_keeps_its_ends() {
     let negative = segments(&f.s, &report["replace_track_path"]["runs"][1]["added"]);
     assert!(negative.iter().any(|(a, _)| *a == ends[1].0) && negative.iter().all(|(_, b)| *b != ends[1].0), "{negative:?}");
     check_tuned(&f.s, &reply, ends, 5);
+}
+
+/// Apply `params`, which asks for round bumps, and check the pair against the straight tracks
+/// `original`, positive then negative, each from its start to its end: each new path runs from its
+/// track's start to its end with no piece shorter than 1 µm, the board holds the reported arcs, the two
+/// paths stay as far apart as the tracks were (to 5 nm), each arc of one track has the pair's
+/// distance in radius to the other's around the same center, the length is met within 1 µm and the
+/// added skew is at most 10 nm. One undo restores the board. Returns the report.
+fn check_round(f: &mut Fixture, params: Value, original: [(Point, Point); 2]) -> Value {
+    let before = encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let held = view(&f.s).arc_tracks().len();
+    let report = tune(&mut f.s, params).unwrap()["tune_pair_length"].take();
+    let paths = ["positive", "negative"].map(|role| LanePath {
+        points: serde_json::from_value(report[role]["points"].clone()).unwrap(),
+        arcs: serde_json::from_value(report[role]["arcs"].clone()).unwrap(),
+    });
+    assert_eq!(report["corners"], "round");
+    assert_eq!(view(&f.s).arc_tracks().len() - held, paths[0].arcs.len() + paths[1].arcs.len());
+    for (path, (start, end)) in paths.iter().zip(original) {
+        assert_eq!((path.points[0], path.points[path.points.len() - 1]), (start, end));
+        assert!(path.points.windows(2).all(|pair| geometry::distance(pair[0], pair[1]) >= 1_000.), "{:?}", path.points);
+    }
+    let across = PadContour::capsule(original[0].0, original[0].1, 0.).gap(&PadContour::capsule(original[1].0, original[1].1, 0.));
+    let apart = closest_approach(&paths[0], &paths[1], f.layer).unwrap();
+    assert!(apart >= across.floor() - 1e-6 && apart <= across + 5., "the tracks were {across} nm apart and are now {apart} nm");
+    let radii = |path: &LanePath| -> Vec<(Point, f64)> {
+        path.arcs.iter().map(|arc| (arc.center, geometry::distance(arc.center, path.points[arc.segment]))).collect()
+    };
+    let [positive, negative] = [radii(&paths[0]), radii(&paths[1])];
+    assert!(positive.len() >= 3 && positive.len() == negative.len());
+    for (center, radius) in positive {
+        let paired =
+            negative.iter().any(|(other, second)| geometry::distance(center, *other) <= 5. && ((radius - second).abs() - across).abs() <= 8.);
+        assert!(paired, "no arc of the negative track goes around {center:?} with {radius} nm: {negative:?}");
+    }
+    assert!(report["error_nm"].as_i64().unwrap().abs() <= 1_000, "{report:#}");
+    assert!(report["skew_added_nm"].as_i64().unwrap().abs() <= 10, "{report:#}");
+    f.s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(f.s.snapshot().unwrap()).unwrap(), before);
+    report
+}
+
+/// Round bumps on a pair keep the gap, the skew and both ends in every direction, on both sides,
+/// where the negative track runs the other way, and for waves lower than a half circle.
+#[test]
+fn round_bumps_keep_a_pairs_gap_around_every_arc() {
+    let straight = [(p(7 * MM, 5_800_000), p(23 * MM, 5_800_000)), (p(7 * MM, 6_200_000), p(23 * MM, 6_200_000))];
+    let round = |f: &Fixture, tracks, extra: Value| {
+        let mut params = tuning(f.pair, tracks, json!({"corners":"round","add_length_nm":3 * MM}));
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        params
+    };
+    let (mut f, tracks) = routed();
+    let measured = lengths(&f.s, f.pair);
+    let params = round(&f, tracks, json!({}));
+    let report = check_round(&mut f, params, straight);
+    // Two widths and the gap, and three widths of spacing, across the centerline's half circle.
+    assert_eq!((&report["radius_nm"], &report["chamfer_nm"]), (&json!(600_000), &Value::Null));
+    let params = round(&f, tracks, json!({"side":"both","layout":"packed"}));
+    check_round(&mut f, params, straight);
+    let params = round(&f, tracks, json!({"add_length_nm":200_000,"amplitude_max_nm":500_000}));
+    let low = check_round(&mut f, params, straight);
+    assert!(low["amplitude_nm"]["max"].as_i64().unwrap() <= 500_000);
+
+    let params = round(&f, tracks, json!({}));
+    tune(&mut f.s, params).unwrap();
+    let after = lengths(&f.s, f.pair);
+    for (before, after) in [(measured.0, after.0), (measured.1, after.1), (measured.2, after.2)] {
+        assert!((after - before - 3 * MM).abs() <= 1_000, "{before} nm became {after} nm");
+    }
+
+    let slanted = drawn_pair(p(10_100_000, 5_826_795), p(9_900_000, 6_173_205), (10_392_305, 6 * MM), (0, 0));
+    for (mut f, tracks, ends) in [pair_at_45((0, 0)), slanted, vertical_pair(false), vertical_pair(true)] {
+        let params = round(&f, tracks, json!({"side":"left"}));
+        check_round(&mut f, params, ends);
+    }
+}
+
+/// Round bumps take their radius from the spacing, so a corner cut beside them is refused, and a bump
+/// that would come within clearance of other copper is refused as a chamfered one is.
+#[test]
+fn round_bumps_on_a_pair_are_refused_like_chamfered_ones() {
+    let (mut f, tracks) = routed();
+    draw(&mut f, &[p(15 * MM, 6_800_000), p(15 * MM, 12 * MM)]);
+    let revision = f.s.revision();
+    let asked = |extra: Value| {
+        let mut params = tuning(f.pair, tracks, json!({"corners":"round","add_length_nm":2_200_000,"layout":"packed"}));
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        params
+    };
+    let (cut, blocked) = (asked(json!({"chamfer_nm":50_000})), asked(json!({})));
+    assert!(tune(&mut f.s, cut).unwrap_err().to_string().contains("chamfer_nm goes with corners chamfer"));
+    assert!(tune(&mut f.s, blocked).unwrap_err().to_string().contains("clearance"));
+    assert_eq!(f.s.revision(), revision);
 }
 
 /// The pair tuning job stepped with a small budget, as the live editor's worker steps it, takes

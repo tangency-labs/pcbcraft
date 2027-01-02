@@ -372,7 +372,7 @@
   Inputs come from a track or a width and the stackup, each with its source. Inner layers and
   sections outside the validated scope are `unsupported`, never extrapolated. A band decision
   needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
-- `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
+- `pcb.tune_track_length` replaces one straight segment with a half-circle or 45° meander that adds a length
   or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
   clearance. A signal path member is tuned on its longest unshared segment unless a track is
   named. **Route › Tune length** runs it and `pcb.tune_pair_length` from the canvas, with the

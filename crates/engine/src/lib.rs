@@ -599,6 +599,8 @@ enum ParamKind {
     MeanderSide,
     /// How a tuned segment's meander bumps are chosen and placed.
     MeanderLayout,
+    /// The shape of a tuned segment's meander bumps.
+    MeanderCorners,
     /// Where a differential pair's tracks converge between their pads and the coupled run.
     PairConverge,
     FootprintPitch,
@@ -1194,6 +1196,7 @@ impl ParamKind {
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
             Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
+            Self::MeanderCorners => json!({"type":"string","enum":board::track::meander::Corners::ALL}),
             Self::PairConverge => json!({"type":"string","enum":board::track::PAIR_CONVERGE}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::CircleRadius => board::transform::circle::radius_schema(),
@@ -2575,7 +2578,9 @@ impl ParamKind {
             Self::MeanderSide if value.as_str().is_some_and(|side| board::track::meander::Side::ALL.contains(&side)) => Ok(()),
             Self::MeanderSide => Err("must be left, right or both"),
             Self::MeanderLayout if value.as_str().is_some_and(|layout| board::track::meander::Layout::ALL.contains(&layout)) => Ok(()),
-            Self::MeanderLayout => Err("must be spread or packed"),
+            Self::MeanderLayout => Err("must be spread, packed or fit"),
+            Self::MeanderCorners if value.as_str().is_some_and(|corners| board::track::meander::Corners::ALL.contains(&corners)) => Ok(()),
+            Self::MeanderCorners => Err("must be chamfer or round"),
             Self::PairConverge if value.as_str().is_some_and(|at| board::track::PAIR_CONVERGE.contains(&at)) => Ok(()),
             Self::PairConverge => Err("must be pads or pair"),
             Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
@@ -6558,7 +6563,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "amplitude_max_nm",
                 required: true,
-                summary: "Largest bump height, segment centerline to bump centerline, in integer nanometers; a cap for the spread layout",
+                summary: "Largest bump height, segment centerline to bump centerline, in integer nanometers; a cap for the spread and fit layouts",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -6570,7 +6575,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "amplitude_min_nm",
                 required: false,
-                summary: "Smallest bump height; omitted, and never less than, width plus spacing plus one corner cut",
+                summary: "Smallest bump height; with chamfered corners it is, omitted or at least, width plus spacing plus one corner cut. Round bumps go down to 10000; omitted, they are width plus spacing high where that fits and lower where it does not",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -6592,9 +6597,27 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::RuleLength,
             },
             Param {
+                name: "corners",
+                required: false,
+                summary: "chamfer (default): rectangular bumps with 45-degree corners; round: every bump ends in a half circle width plus spacing across, centerline to centerline",
+                kind: ParamKind::MeanderCorners,
+            },
+            Param {
                 name: "chamfer_nm",
                 required: false,
                 summary: "Length of each 45-degree corner cut along its legs, 1 nm to half of width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "near_nm",
+                required: false,
+                summary: "With layout fit only: distance along the segment from its start point that the bumps are centred on, or as close to it as they fit. Omitted, the middle",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "bump_pitch_nm",
+                required: false,
+                summary: "Distance from one bump to the next along the segment, in either layout; refused below the least the width and spacing allow. Omitted, bumps are as close as the spacing allows (packed) or spread evenly",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -6606,7 +6629,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "layout",
                 required: false,
-                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the segment; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the segment; packed: the fewest bumps up to amplitude_max_nm, packed in the middle; fit: packed at the first height and place along the segment that reaches the length and clears other copper, half circles nearest near_nm first",
                 kind: ParamKind::MeanderLayout,
             },
             Param {
@@ -6664,7 +6687,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "amplitude_max_nm",
                 required: true,
-                summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread layout",
+                summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread and fit layouts",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -6676,7 +6699,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "amplitude_min_nm",
                 required: false,
-                summary: "Smallest bump height; omitted, and never less than, the pair's copper width (two widths plus the gap) plus spacing plus one corner cut",
+                summary: "Smallest bump height; with chamfered corners it is, omitted or at least, the pair's copper width (two widths plus the gap) plus spacing plus one corner cut. Round bumps go down to 10000; omitted, they are that width plus spacing high where that fits and lower where it does not",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -6686,9 +6709,27 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::RuleLength,
             },
             Param {
+                name: "corners",
+                required: false,
+                summary: "chamfer (default): rectangular bumps with 45-degree corners; round: every bump ends in half circles around one center, the centerline's as wide as the pair's copper width plus spacing",
+                kind: ParamKind::MeanderCorners,
+            },
+            Param {
                 name: "chamfer_nm",
                 required: false,
                 summary: "Length of each 45-degree corner cut along the centerline's legs, 1 nm to half of the pair's copper width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "near_nm",
+                required: false,
+                summary: "With layout fit only: distance along the positive track from its start point that the bumps are centred on, or as close to it as they fit. Omitted, the middle",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "bump_pitch_nm",
+                required: false,
+                summary: "Distance from one bump to the next along the segment, in either layout; refused below the least the width and spacing allow. Omitted, bumps are as close as the spacing allows (packed) or spread evenly",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -6700,7 +6741,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "layout",
                 required: false,
-                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the run; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the run; packed: the fewest bumps up to amplitude_max_nm, packed in the middle; fit: packed at the first height and place along the run that reaches the length and clears other copper, the lowest bumps nearest near_nm first",
                 kind: ParamKind::MeanderLayout,
             },
             Param {

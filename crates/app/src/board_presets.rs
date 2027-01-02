@@ -443,38 +443,45 @@ impl PcbApp {
 }
 
 impl PcbApp {
-    /// Route › Tune length's two options in place of the track and via sizes: the meander's
-    /// spacing, which reads "Auto" while the rules set it, and whether the bumps rise on the
-    /// pointer's side or alternate on both. A typed spacing confirmed with Enter or by leaving the
+    /// Route › Tune length's options in place of the track and via sizes: the meander's spacing,
+    /// highest bump and pitch, which read "Auto" while the tool sets them, and whether the bumps rise
+    /// on the pointer's side or alternate on both. A typed length confirmed with Enter or by leaving the
     /// changed field applies to the next preview; a refused one is reported in the status bar
-    /// with the field restored. The live targets are `routing_size:{view}:tune_spacing` and
-    /// `routing_size:{view}:tune_sides` with its rows `…:tune_sides:one` and `…:tune_sides:both`.
+    /// with the field restored. The live targets are `routing_size:{view}:tune_spacing`,
+    /// `…:tune_min_height`, `…:tune_max_height`, `…:tune_pitch` and `routing_size:{view}:tune_sides` with its rows `…:tune_sides:one` and `…:tune_sides:both`.
     pub(super) fn tune_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
-        const SPACING: &str = "Spacing";
         let unit = self.preferences.units;
         let view = self.views.active.id();
         let enabled = !self.views.active.board.tracks.committing();
         let tune = &mut self.views.active.board.tracks.tune;
         tune.unit = unit;
-        let shown = tune.spacing_label(unit);
-        if !tune.editing {
-            tune.text.clone_from(&shown);
-        }
-        let response = workspace::ribbon_field(ui, SPACING, compact, |ui| {
-            pcbcraft_chrome::rule_form::length_field(ui, &mut tune.text, enabled, "Meander spacing")
-        });
-        automation::publish(ui, &response, format!("routing_size:{}:tune_spacing", view.0));
-        if response.gained_focus() {
-            (tune.editing, tune.edited) = (true, false);
-        }
-        tune.edited |= response.changed();
-        if response.lost_focus() {
-            tune.editing = false;
-            routing_error(ui, view, "tune_spacing", &mut self.message, None);
-            if tune.edited && tune.text != shown {
-                let text = tune.text.clone();
-                if let Err(error) = tune.select_spacing(&text, unit) {
-                    routing_error(ui, view, "tune_spacing", &mut self.message, Some(format!("{SPACING}: {error}")));
+        let fields = [
+            (&mut tune.spacing, "Spacing", "tune_spacing", "Meander spacing"),
+            (&mut tune.min_height, "Min height", "tune_min_height", "Lowest meander bump"),
+            (&mut tune.max_height, "Max height", "tune_max_height", "Highest meander bump"),
+            (&mut tune.pitch, "Pitch", "tune_pitch", "Distance between meander bumps"),
+        ];
+        for (field, title, key, name) in fields {
+            let shown = field.label(unit);
+            if !field.editing {
+                field.text.clone_from(&shown);
+            }
+            let response = workspace::ribbon_field_with_extra_width(ui, title, compact, workspace::NARROW_FIELD, |ui| {
+                pcbcraft_chrome::rule_form::length_field(ui, &mut field.text, enabled, name)
+            });
+            automation::publish(ui, &response, format!("routing_size:{}:{key}", view.0));
+            if response.gained_focus() {
+                (field.editing, field.edited) = (true, false);
+            }
+            field.edited |= response.changed();
+            if response.lost_focus() {
+                field.editing = false;
+                routing_error(ui, view, key, &mut self.message, None);
+                if field.edited && field.text != shown {
+                    let text = field.text.clone();
+                    if let Err(error) = field.select(&text, unit) {
+                        routing_error(ui, view, key, &mut self.message, Some(format!("{title}: {error}")));
+                    }
                 }
             }
         }

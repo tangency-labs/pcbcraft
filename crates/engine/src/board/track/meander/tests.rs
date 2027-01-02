@@ -8,11 +8,14 @@ fn spec(add_nm: i64) -> Spec {
         end: Point { x_nm: 20_000_000, y_nm: 0 },
         width_nm: 200_000,
         spacing_nm: 200_000,
+        corners: Corners::Chamfer,
         chamfer_nm: None,
         amplitude_min_nm: None,
         amplitude_max_nm: 1_500_000,
+        bump_pitch_nm: None,
         from_nm: None,
         to_nm: None,
+        leads_nm: None,
         side: Side::Left,
         layout: Layout::Spread,
         add_nm,
@@ -94,7 +97,7 @@ fn never_runs_closer_to_itself_than_the_spacing() {
     // The smallest amplitude the floor allows still keeps the spacing.
     let mut floor = spec(1);
     floor.amplitude_max_nm = 600_000;
-    floor.add_nm = bump_gain(600_000., 200_000.).floor() as i64;
+    floor.add_nm = Corners::Chamfer.gain(600_000., 200_000.).floor() as i64;
     let meander = plan(&floor).unwrap();
     assert_eq!(meander.amplitude_nm, (600_000, 600_000));
     assert_self_spacing(&meander.points, 400_000, 0.);
@@ -274,7 +277,7 @@ fn capacity_is_the_most_the_segment_holds_at_full_height() {
 fn at_most_takes_the_most_a_bump_count_reaches_under_the_cap() {
     let mut base = spec(0);
     (base.end.x_nm, base.spacing_nm, base.amplitude_max_nm) = (4_000_000, 100_000, 600_000);
-    let (least, one) = (bump_gain(450_000., 150_000.), bump_gain(600_000., 150_000.).floor() as i64);
+    let (least, one) = (Corners::Chamfer.gain(450_000., 150_000.), Corners::Chamfer.gain(600_000., 150_000.).floor() as i64);
     assert_eq!(at_most(&base, 900_000).unwrap(), one);
     // A cap exactly at two bumps' lowest length gets two bumps, in both layouts.
     let two = (2. * least).ceil() as i64;
@@ -318,7 +321,7 @@ fn at_most_keeps_a_count_the_planner_accepts_by_rounding() {
     let mut base = spec(0);
     (base.end.x_nm, base.width_nm, base.spacing_nm) = (30_000_000, 250_000, 750_000);
     (base.amplitude_min_nm, base.amplitude_max_nm) = (Some(1_500_000), 1_500_000);
-    let two = 2. * bump_gain(1_500_000., 500_000.);
+    let two = 2. * Corners::Chamfer.gain(1_500_000., 500_000.);
     let cap = two.floor() as i64;
     assert!(two.ceil() as i64 > cap, "the case needs a fractional two-bump length: {two}");
     for layout in [Layout::Spread, Layout::Packed] {
@@ -345,4 +348,200 @@ fn the_point_limit_is_named_when_it_caps_the_bumps() {
     assert!(error.contains("the path point limit allows at most 2 bumps"), "{error}");
     let error = plan(&spec(60_000_000)).unwrap_err();
     assert!(error.contains("the segment holds at most"), "{error}");
+}
+
+/// `spec` with round bumps.
+fn round(add_nm: i64) -> Spec {
+    Spec { corners: Corners::Round, ..spec(add_nm) }
+}
+
+/// The path as short straight chords, for distances.
+fn chords(meander: &Meander) -> Vec<Vec<Point>> {
+    let piece = |(segment, pair): (usize, &[Point])| match meander.arcs.iter().find(|arc| arc.segment == segment) {
+        Some(arc) => ArcGeometry::from_stroke(arc.center, pair[0], pair[1], arc.direction, 100_000).unwrap().display_points(10.),
+        None => pair.to_vec(),
+    };
+    meander.points.windows(2).enumerate().map(piece).collect()
+}
+
+/// Every bump ends in a half circle one pitch across, neighbours join in another, and quarter
+/// circles lead in and out, tangent to the legs.
+#[test]
+fn round_bumps_end_in_half_circles_of_the_pitch() {
+    let plan = plan(&Spec { layout: Layout::Packed, ..round(6_000_000) }).unwrap();
+    assert!(plan.bumps >= 2, "{plan:?}");
+    assert_eq!((plan.pitch_nm, plan.chamfer_nm), (400_000, 200_000));
+    assert_eq!(plan.arcs.len(), 2 * plan.bumps + 1, "one arc per top, one between bumps and one at each end");
+    let sweeps: Vec<f64> = plan
+        .arcs
+        .iter()
+        .map(|arc| {
+            let (start, end) = (plan.points[arc.segment], plan.points[arc.segment + 1]);
+            let geometry = ArcGeometry::from_stroke(arc.center, start, end, arc.direction, 100_000).unwrap();
+            assert!((geometry.radius() - 200_000.).abs() < 1.5);
+            geometry.sweep().to_degrees()
+        })
+        .collect();
+    let ends = [sweeps[0], sweeps[sweeps.len() - 1]];
+    assert!(ends.iter().all(|sweep| (sweep - 90.).abs() < 0.01), "{sweeps:?}");
+    assert!(sweeps[1..sweeps.len() - 1].iter().all(|sweep| (sweep - 180.).abs() < 0.01), "{sweeps:?}");
+    let highest = chords(&plan).iter().flatten().map(|p| p.y_nm).min().unwrap();
+    assert!((highest + plan.amplitude_nm.1).abs() <= 2, "left is up, as high as the amplitude says: {highest}");
+}
+
+/// Round bumps reach the length at any angle, on either side, in both layouts, and legs keep
+/// the pitch.
+#[test]
+fn round_bumps_reach_the_length_and_keep_the_spacing() {
+    for (x_nm, y_nm) in [(20_000_000, 0), (0, -20_000_000), (14_142_135, 14_142_137), (-17_320_509, 9_999_998)] {
+        for side in [Side::Left, Side::Right, Side::Both] {
+            for (layout, add) in [(Layout::Spread, 2_345_678), (Layout::Packed, 9_876_543)] {
+                for spacing_nm in [200_000, 150_001, 450_000] {
+                    let plan = plan(&Spec { end: Point { x_nm, y_nm }, side, layout, spacing_nm, ..round(add) }).unwrap();
+                    assert!((plan.added_nm - add as f64).abs() < 100., "{} for {add}", plan.added_nm);
+                    let pieces = chords(&plan);
+                    // Pieces less than half a circle apart along the path are parts of one curve.
+                    let turn = std::f64::consts::PI * plan.chamfer_nm as f64 - 25.;
+                    for i in 0..pieces.len() {
+                        for j in (i + 3..pieces.len()).filter(|&j| pieces[i + 1..j].iter().map(|piece| polyline_length(piece)).sum::<f64>() >= turn) {
+                            let near = |a: &[Point], b: &[Point]| segment_distance(a[0], a[1], b[0], b[1]);
+                            let gap = pieces[i].windows(2).flat_map(|a| pieces[j].windows(2).map(move |b| near(a, b))).fold(f64::INFINITY, f64::min);
+                            assert!(gap >= (200_000 + spacing_nm) as f64 - 25., "pieces {i} and {j} are {gap} nm apart: {plan:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The lowest round bump with a full half circle is one pitch high and takes two pitches of track.
+#[test]
+fn a_half_circle_bump_is_one_pitch_high() {
+    let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, amplitude_max_nm: 600_000, ..round(1) };
+    let end = |x_nm| Point { x_nm, y_nm: 0 };
+    let most = capacity(&Spec { end: end(2_400_000), ..tight }).unwrap();
+    let lowest = plan(&Spec { end: end(2_400_000), add_nm: most, ..tight }).unwrap();
+    assert_eq!((lowest.bumps, lowest.amplitude_nm.1), (1, 600_000));
+    // A nanometre less track holds a slightly lower one, or none when that height is required.
+    let less = capacity(&Spec { end: end(2_399_000), ..tight }).unwrap();
+    assert!(less < most && less > most * 9 / 10, "{less} against {most}");
+    let tight = Spec { amplitude_min_nm: Some(600_000), ..tight };
+    assert!(capacity(&Spec { end: end(2_399_000), ..tight }).unwrap_err().contains("one bump needs at least 2400000 nm"));
+    // The spacing that the refusal suggests fits.
+    let short = Spec { end: end(1_900_000), amplitude_max_nm: 1_000_000, ..tight };
+    let refused = capacity(&short).unwrap_err();
+    assert!(refused.contains("; spacing_nm 325000 nm or less fits one"), "{refused}");
+    assert!(capacity(&Spec { spacing_nm: 325_000, ..short }).is_ok());
+    // Without anything at the ends to keep clear of, two pitches of track are enough.
+    assert!(capacity(&Spec { end: end(1_200_000), leads_nm: Some((0, 0)), ..tight }).is_ok());
+    assert!(capacity(&Spec { end: end(1_199_000), leads_nm: Some((0, 0)), ..tight }).unwrap_err().contains("at least 1200000 nm"));
+}
+
+/// Round bumps lower than their half circle become waves of the same radius, down to 10 um. They add
+/// what is asked, are as high as reported, take less track and stay smooth.
+#[test]
+fn low_round_bumps_are_waves_of_the_same_radius() {
+    for (x_nm, y_nm) in [(20_000_000, 0), (14_142_135, 14_142_137), (-17_320_509, 9_999_998)] {
+        for spacing_nm in [1_000, 200_000, 450_000] {
+            for height in [10_000, 50_000, 150_000, 200_999] {
+                let base = Spec { end: Point { x_nm, y_nm }, width_nm: 150_000, spacing_nm, amplitude_max_nm: height, ..round(1) };
+                let most = capacity(&base).unwrap();
+                for layout in [Layout::Spread, Layout::Packed] {
+                    let plan = plan(&Spec { add_nm: most, layout, ..base }).unwrap();
+                    let case = format!("{x_nm} {spacing_nm} {height} {layout:?}");
+                    // More bumps a little lower can add more than the most that fit at the full height.
+                    assert!(plan.amplitude_nm.1 <= height && plan.amplitude_nm.1 > height * 4 / 5, "{case}: {:?}", plan.amplitude_nm);
+                    assert!((plan.added_nm - most as f64).abs() <= 2. * plan.bumps as f64, "{case}: {} for {most}", plan.added_nm);
+                    let (first, second) = (plan.arcs[0], plan.arcs[1]);
+                    let radius = |arc: &PathArc| {
+                        let at = plan.points[arc.segment];
+                        ((at.x_nm - arc.center.x_nm) as f64).hypot((at.y_nm - arc.center.y_nm) as f64)
+                    };
+                    let expected = plan.chamfer_nm as f64;
+                    assert!((radius(&first) - expected).abs() < 4. && (radius(&second) - expected).abs() < 4., "{case}");
+                }
+            }
+        }
+    }
+    let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, amplitude_max_nm: 100_000, ..round(1) };
+    let one = Spec { end: Point { x_nm: 900_000, y_nm: 0 }, leads_nm: Some((0, 0)), ..tight };
+    assert!(capacity(&one).is_ok(), "a low bump takes less than two pitches, 1200000 nm");
+    // Without a requested minimum a small addition gets one low bump; with one it is refused.
+    let little = Spec { amplitude_max_nm: 1_000_000, add_nm: 50_000, ..tight };
+    let low = plan(&little).unwrap();
+    assert!(low.bumps == 1 && low.amplitude_nm.1 < 600_000, "{low:?}");
+    assert!(plan(&Spec { amplitude_min_nm: Some(600_000), ..little }).unwrap_err().contains("less than one bump of amplitude 600000 nm"));
+    assert!(plan(&Spec { amplitude_min_nm: Some(9_999), ..little }).unwrap_err().contains("at least 10000 nm"));
+}
+
+/// With a largest height below the half circle, a length between what whole counts of bumps of that
+/// height add is met by lower waves, in both layouts.
+#[test]
+fn low_waves_reach_every_length_between_bump_counts() {
+    let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, amplitude_max_nm: 300_000, ..round(1) };
+    let most = capacity(&tight).unwrap();
+    for layout in [Layout::Spread, Layout::Packed] {
+        for tenth in 1..=10 {
+            let wanted = most * tenth / 10;
+            let plan = plan(&Spec { add_nm: wanted, layout, ..tight }).unwrap();
+            assert!(plan.amplitude_nm.1 <= 300_000, "{layout:?} {wanted}: {plan:?}");
+            assert!((plan.added_nm - wanted as f64).abs() <= 2. * plan.bumps as f64, "{layout:?}: {} for {wanted}", plan.added_nm);
+        }
+    }
+}
+
+/// How many round bumps fit is judged at the height they get, not at the largest allowed: a low wave
+/// takes less track, and raising only the largest height never takes a length away.
+#[test]
+fn lower_waves_fit_where_the_largest_height_does_not() {
+    let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, ..round(1) };
+    let end = |x_nm| Point { x_nm, y_nm: 0 };
+    let two = Spec { end: end(3_580_000), amplitude_max_nm: 600_000, add_nm: 850_000, ..tight };
+    assert_eq!(at_most(&two, 850_000).unwrap(), 850_000);
+    assert!(capacity(&two).unwrap() >= 850_000);
+    for layout in [Layout::Spread, Layout::Packed] {
+        let plan = plan(&Spec { layout, ..two }).unwrap();
+        assert_eq!(plan.bumps, 2, "{layout:?}");
+        assert!((plan.added_nm - 850_000.).abs() < 5., "{layout:?}: {plan:?}");
+    }
+    for (x_nm, add_nm) in [(1_900_000, 30_000), (2_100_000, 50_000)] {
+        let mut most = 0;
+        for amplitude_max_nm in [100_000, 130_000, 160_000, 300_000, 600_000, 1_000_000, 20_000_000] {
+            let case = format!("{x_nm} nm, at most {amplitude_max_nm} nm high");
+            let spec = Spec { end: end(x_nm), amplitude_max_nm, add_nm, ..tight };
+            let held = capacity(&spec).unwrap();
+            assert!(held >= most, "{case}: {held} after {most}");
+            most = held;
+            assert_eq!(at_most(&spec, add_nm).unwrap(), add_nm.min(held), "{case}");
+            if held < add_nm {
+                continue;
+            }
+            for layout in [Layout::Spread, Layout::Packed] {
+                let low = plan(&Spec { layout, ..spec }).unwrap();
+                assert!((low.added_nm - add_nm as f64).abs() < 5., "{case}, {layout:?}: {low:?}");
+            }
+            let fitted = fitting(&spec, None, |_| None, plan).unwrap();
+            assert!((fitted.added_nm - add_nm as f64).abs() < 5., "{case}: {fitted:?}");
+        }
+        assert!(most >= add_nm);
+    }
+}
+
+/// A bump pitch sets the distance between bumps in both layouts, and one the spacing does not
+/// allow is refused with the least that works.
+#[test]
+fn a_bump_pitch_spaces_the_bumps() {
+    for (corners, least) in [(Corners::Round, 800_000), (Corners::Chamfer, 1_600_000)] {
+        for layout in [Layout::Spread, Layout::Packed] {
+            let wanted = Spec { corners, layout, bump_pitch_nm: Some(2_500_000), ..spec(7_000_000) };
+            let plan = plan(&wanted).unwrap();
+            assert!(plan.bumps >= 2, "{plan:?}");
+            assert_eq!(plan.bump_pitch_nm, Some(2_500_000));
+            assert!((plan.added_nm - 7_000_000.).abs() < 100.);
+            let tight = Spec { bump_pitch_nm: Some(least - 1), ..wanted };
+            assert!(super::plan(&tight).unwrap_err().contains(&format!("at least {least} nm")));
+            assert!(super::plan(&Spec { bump_pitch_nm: Some(least), ..wanted }).is_ok());
+        }
+    }
 }

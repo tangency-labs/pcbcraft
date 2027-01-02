@@ -188,27 +188,45 @@ fn groups_hold_the_member_and_g_cycles_through_them() {
     assert_eq!(tool.group().map(|g| g.id), Some(a));
 }
 
-/// A group target packs the meander to the group's target length; without one it fills the
-/// segment at the pointer's height. The ribbon's spacing and sides go along, and only the dry run
+/// A group target lets the command find the height and place that fit, whatever the pointer's
+/// distance; without one the meander fills the segment at the pointer's height. The ribbon's spacing and sides go along, and only the dry run
 /// carries `dry_run`.
 #[test]
 fn the_request_follows_the_group_and_the_options() {
     let (board, group, track) = (fresh_id(), fresh_id(), fresh_id());
     let member = json!({"kind": "net", "net": fresh_id()});
     let copper = json!({"track": track});
-    let grouped = request(&copper, Some(&member), -1_234_567., (Some(300_000), false), Some(group), (board, 7), true).unwrap();
+    let grouped = request(
+        &copper,
+        Some(&member),
+        (-1_234_567., "right", 4_000_000),
+        Options { spacing_nm: Some(300_000), min_height_nm: Some(100_000), max_height_nm: Some(800_000), pitch_nm: Some(2_000_000) },
+        Some(group),
+        (board, 7),
+        true,
+    )
+    .unwrap();
     assert_eq!(
         grouped,
-        json!({"track": track, "board": board, "expected_revision": 7, "amplitude_max_nm": 1_230_000, "side": "right",
-            "spacing_nm": 300_000, "group": group, "member": member, "layout": "packed", "dry_run": true})
+        json!({"track": track, "board": board, "expected_revision": 7, "amplitude_max_nm": 800_000, "side": "right",
+            "spacing_nm": 300_000, "amplitude_min_nm": 100_000, "bump_pitch_nm": 2_000_000, "group": group, "member": member, "layout": "fit", "near_nm": 4_000_000, "dry_run": true})
     );
-    let free = request(&copper, Some(&member), 2_000_000., (None, true), None, (board, 7), false).unwrap();
+    let auto = |offset: f64| request(&copper, Some(&member), (offset, "left", 0), Options::default(), Some(group), (board, 7), true).unwrap();
+    assert_eq!(auto(0.)["amplitude_max_nm"], json!(FIT_LIMIT_NM));
+    assert_eq!(auto(0.), auto(3_000_000.), "the pointer's distance changes nothing, so nothing is planned again");
+    let free = request(&copper, Some(&member), (2_000_000., "both", 4_000_000), Options::default(), None, (board, 7), false).unwrap();
     assert_eq!(
         free,
         json!({"track": track, "board": board, "expected_revision": 7, "amplitude_max_nm": 2_000_000, "side": "both",
             "add_length_nm": MOST_ADDED_NM, "at_most": true})
     );
-    assert!(request(&copper, None, 5_000., (None, false), None, (board, 7), true).is_none(), "too close to raise a bump");
+    assert!(request(&copper, None, (5_000., "left", 0), Options::default(), None, (board, 7), true).is_none(), "too close to raise a bump");
+    // Chosen heights come first: the smallest also right on the track, the largest also above 20 mm.
+    let low = Options { min_height_nm: Some(300_000), ..Options::default() };
+    assert_eq!(request(&copper, None, (5_000., "left", 0), low, None, (board, 7), true).unwrap()["amplitude_max_nm"], json!(300_000));
+    let high = Options { max_height_nm: Some(30_000_000), ..Options::default() };
+    let high = request(&copper, Some(&member), (0., "left", 0), high, Some(group), (board, 7), true).unwrap();
+    assert_eq!(high["amplitude_max_nm"], json!(30_000_000));
 }
 
 /// The label gives the net, its length before and after and what is left to the group's target,
@@ -223,6 +241,10 @@ fn the_label_reads_lengths_and_refusals() {
     assert!(label("RXD2", &over, Some("RX"), Unit::Mm).ends_with("0.30 mm over"));
     assert_eq!(label("RXD2", &json!({"added_nm": 5_000_000, "length": null}), None, Unit::Mm), "RXD2 +5.00 mm");
     assert_eq!(label("CLK", &json!({"added_nm": 2_540_000}), None, Unit::Mil), "CLK +100.0 mil");
+    let one = json!({"added_nm": 5_000_000, "amplitude_nm": {"min": 799_999, "max": 800_000}, "bump_pitch_nm": null});
+    assert_eq!(label("CLK", &one, None, Unit::Mm), "CLK +5.00 mm\nheight 0.80 mm");
+    let several = json!({"added_nm": 5_000_000, "amplitude_nm": {"min": 799_999, "max": 800_000}, "bump_pitch_nm": 2_400_000});
+    assert_eq!(label("CLK", &several, None, Unit::Mm), "CLK +5.00 mm\nheight 0.80, pitch 2.40 mm");
 
     let reason = "the meander would come 50000 nm from track abc (net GND), inside the 200000 nm clearance; lower amplitude_max_nm, change side";
     assert_eq!(readable(reason, Unit::Mm), "The meander would come 0.05 mm from track abc (net GND), inside the 0.20 mm clearance");
@@ -260,6 +282,12 @@ fn common_refusals_say_what_to_do() {
     assert_eq!(
         readable("2403124 nm falls between 1 and 2 bumps within amplitudes 1500000 to 1600000 nm; widen the amplitude range", Unit::Mm),
         "2.40 mm to add falls between 1 and 2 bumps: move further out for 1, or lower the spacing for 2"
+    );
+    let short = "the segment is 1900000 nm long; one bump needs at least 2400000 nm with the straight track kept at the segment's ends";
+    assert_eq!(readable(short, Unit::Mm), "One bump needs 2.40 mm of straight track: lower the spacing or tune a longer track");
+    assert_eq!(
+        readable(&format!("{short}; spacing_nm 328000 nm or less fits one"), Unit::Mm),
+        "One bump needs 2.40 mm of straight track: set Spacing to 0.32 mm or less, or tune a longer track"
     );
     let full = "the side-by-side stretch of the two tracks holds at most 1 bumps, which add at most 2000000 nm at amplitude_max_nm \
         1000000 nm; 3000000 nm is needed. Raise amplitude_max_nm or tune a longer side-by-side stretch";
@@ -305,19 +333,20 @@ fn a_refusal_leaves_no_earlier_meander_behind() {
     assert_eq!(tool.refusal(None).as_deref(), Some("This track is locked. Unlock it to tune it."), "the tool's own advice stays");
 }
 
-/// The spacing field reads Auto or empty as the rules' spacing and refuses zero.
+/// A length option reads Auto or empty as no value and refuses zero.
 #[test]
-fn the_spacing_field_takes_auto_or_a_length() {
-    assert_eq!(parse_spacing("Auto", Unit::Mm), Ok(None));
-    assert_eq!(parse_spacing("  ", Unit::Mm), Ok(None));
-    assert_eq!(parse_spacing("0.3", Unit::Mm), Ok(Some(300_000)));
-    assert_eq!(parse_spacing("0.3 mm", Unit::Mil), Ok(Some(300_000)));
-    assert!(parse_spacing("0", Unit::Mm).is_err());
-    assert!(parse_spacing("wide", Unit::Mm).is_err());
-    let mut tool = TuneTool::default();
-    assert_eq!(tool.spacing_label(Unit::Mm), "Auto");
-    tool.select_spacing("0.25", Unit::Mm).unwrap();
-    assert_eq!(tool.spacing_nm, Some(250_000));
+fn a_length_option_takes_auto_or_a_length() {
+    assert_eq!(parse_option("Auto", Unit::Mm), Ok(None));
+    assert_eq!(parse_option("  ", Unit::Mm), Ok(None));
+    assert_eq!(parse_option("0.3", Unit::Mm), Ok(Some(300_000)));
+    assert_eq!(parse_option("0.3 mm", Unit::Mil), Ok(Some(300_000)));
+    assert!(parse_option("0", Unit::Mm).is_err());
+    assert!(parse_option("wide", Unit::Mm).is_err());
+    let mut field = Field::default();
+    assert_eq!(field.label(Unit::Mm), "Auto");
+    field.select("0.25", Unit::Mm).unwrap();
+    assert!(field.select("0", Unit::Mm).is_err());
+    assert_eq!(field.value_nm, Some(250_000), "refused text keeps the value");
 }
 
 /// A target stays only for the view input and active layer it was picked on: switching the active
@@ -366,4 +395,67 @@ fn a_click_on_another_request_drops_the_earlier_meander() {
     tune.latch(&clicked);
     assert_eq!(tune.shown.as_ref().map(|shown| &shown.params), Some(&clicked));
     assert_eq!(tune.pending.as_ref(), Some(&clicked));
+}
+
+/// While the pointer only changes the height, the dry run in progress is left to answer, so a
+/// moving pointer cannot postpone the preview for ever. Another side or spacing replaces it.
+#[test]
+fn a_moving_pointer_waits_for_the_running_plan() {
+    let planned = json!({"amplitude_max_nm": 500_000, "side": "left"});
+    let mut tune = TuneTool { requested: Some(planned.clone()), awaiting: true, ..TuneTool::default() };
+    assert!(tune.waits_for_answer(&json!({"amplitude_max_nm": 510_000, "side": "left"})));
+    assert!(!tune.waits_for_answer(&planned));
+    assert!(!tune.waits_for_answer(&json!({"amplitude_max_nm": 500_000, "side": "right"})));
+    tune.awaiting = false;
+    assert!(!tune.waits_for_answer(&json!({"amplitude_max_nm": 510_000, "side": "left"})), "answered: the next one is planned");
+}
+
+/// The place along the track is the pointer's projection in 0.1 mm steps, inside the track, also for
+/// a track drawn at an angle; a pair is measured along its positive track.
+#[test]
+fn the_place_along_the_track_follows_the_pointer() {
+    let layer = fresh_id();
+    let flat = Copper::Track(track(layer, p(1_000_000, 0), p(11_000_000, 0)));
+    assert_eq!(flat.near_nm(p(5_250_000, 3_000_000)), 4_200_000);
+    assert_eq!((flat.near_nm(p(-9_000_000, 0)), flat.near_nm(p(90_000_000, 0))), (0, 10_000_000));
+    let slanted = Copper::Track(track(layer, p(0, 0), p(3_000_000, 4_000_000)));
+    assert_eq!(slanted.near_nm(p(1_530_000, 2_040_000)), 2_500_000);
+    let (positive, negative) = (track(layer, p(2_000_000, 0), p(9_000_000, 0)), track(layer, p(0, 400_000), p(9_000_000, 400_000)));
+    assert_eq!(Copper::Pair { pair: fresh_id(), positive, negative }.near_nm(p(3_000_000, 0)), 1_000_000);
+}
+
+/// The last refusal stays while the next request is planned, and clears once that is answered or
+/// withdrawn, so the label does not alternate with a prompt.
+#[test]
+fn a_refusal_stays_until_the_next_answer() {
+    let mut tool = TuneTool { tool: true, unit: Unit::Mm, ..TuneTool::default() };
+    tool.target = Some(Target {
+        source: ViewInput::picture(BoardTarget { project: fresh_id(), board: fresh_id() }),
+        copper: Copper::Track(track(fresh_id(), p(0, 0), p(10_000_000, 0))),
+        name: "RXD2".into(),
+        groups: Vec::new(),
+        member: None,
+    });
+    tool.requested = Some(json!({"amplitude_max_nm": 500_000}));
+    tool.refuse("the meander would come 50000 nm from track abc");
+    assert!(tool.refusal(None).is_some_and(|reason| reason.contains("0.05 mm")));
+    tool.requested = Some(json!({"amplitude_max_nm": 600_000}));
+    assert!(tool.refusal(None).is_some(), "still there while the next one is planned");
+    tool.adopt(json!({"amplitude_max_nm": 600_000}), &json!({"tune_track_length": {"points": [], "added_nm": 1_000_000}}));
+    assert_eq!(tool.refusal(None), None);
+    tool.refuse("no room");
+    assert!(tool.withdraw());
+    assert_eq!(tool.refusal(None), None);
+}
+
+/// The side follows the pointer, except within a track width of the track, where it stays.
+#[test]
+fn the_side_holds_while_the_pointer_is_on_the_track() {
+    let mut tool = TuneTool::default();
+    assert_eq!(tool.side_for(50_000., 200_000), "left", "the first side is where the pointer is");
+    assert_eq!(tool.side_for(-150_000., 200_000), "left");
+    assert_eq!(tool.side_for(-250_000., 200_000), "right");
+    assert_eq!(tool.side_for(150_000., 200_000), "right");
+    tool.both_sides = true;
+    assert_eq!(tool.side_for(900_000., 200_000), "both");
 }
