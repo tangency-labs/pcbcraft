@@ -410,10 +410,17 @@ impl<'a> Scene<'a> {
     }
 }
 
-/// The `[min, max]` of everything drawn on the addressed sheet, with fields, labels, titles and
-/// notes at their estimated width (see [`text_width`]). `None` for an empty sheet.
+/// The `[min, max]` of everything drawn on the addressed sheet except notes, whose strokes can be
+/// measured exactly, with fields, labels and titles at their estimated width (see [`text_width`]).
+/// `None` when nothing else is drawn.
 pub(crate) fn drawn_extent(sheet: &Project) -> Option<[Point; 2]> {
-    let all = bound(Scene::new(sheet).obstacles.iter().flat_map(|obstacle| [obstacle.extent.min, obstacle.extent.max]))?;
+    let all = bound(
+        Scene::new(sheet)
+            .obstacles
+            .iter()
+            .filter(|obstacle| !matches!(obstacle.kind, Kind::Text))
+            .flat_map(|obstacle| [obstacle.extent.min, obstacle.extent.max]),
+    )?;
     Some([all.min, all.max])
 }
 

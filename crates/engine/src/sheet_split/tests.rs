@@ -1066,6 +1066,23 @@ fn split_paper_holds_a_long_note() {
     }
 }
 
+/// Narrow letters count at their drawn width, not at an estimated one: paper that holds the part and
+/// the note is not missed by measuring the note too wide.
+#[test]
+fn split_paper_measures_narrow_notes_as_drawn() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let at = Point { x_nm: -480 * GRID_NM, y_nm: 0 };
+    let part = resistor(&mut s, at.x_nm, at.y_nm);
+    apply(&mut s, crate::sheet_text::ADD, json!({"text":"i".repeat(128),"height_nm":10_000_000,"x_nm":0,"y_nm":0,"align":"start","rotation":0}));
+    let text = s.project().unwrap().texts()[0].object_id();
+    apply(&mut s, SPLIT, json!({"items":{"symbols":[part],"wires":[],"texts":[text]},"name":"Narrow"}));
+    let view = s.project().unwrap().for_sheet(sheet_named(&s, "Narrow")).unwrap();
+    let [low, high] = view.page().unwrap().corners();
+    let ink = view.texts()[0].graphics().iter().flat_map(|line| line.paths()).flatten().map(|p| p.x_nm).max().unwrap();
+    assert!(low.x_nm <= at.x_nm && ink <= high.x_nm, "{low:?} {high:?} does not hold {at:?} and {ink}");
+}
+
 /// A reference placed far from its part and a long net name move along on the new paper too.
 #[test]
 fn split_paper_holds_far_fields_and_long_names() {
