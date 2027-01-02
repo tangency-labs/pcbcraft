@@ -1129,7 +1129,9 @@ For an explicit-library `schematic.place_symbol`, pass `library`, `definition`,
 `definition_revision` and `definition_digest` from search, plus the usual sheet,
 coordinates and `expected_revision`. Placement checks both project revision and
 the exact definition content, so a source refresh during a preview cannot
-substitute another symbol. Existing starter-only calls remain valid.
+substitute another symbol. Existing starter-only calls remain valid. Given the
+address or digest of a part, it refuses and names `schematic.place_part`, which in
+turn names `schematic.place_symbol` when it is given a symbol.
 
 A removed source cannot be restored by a late worker result. A source change
 through MCP while a worker is loading invalidates that delayed result. A blocked

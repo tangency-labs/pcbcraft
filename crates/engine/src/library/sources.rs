@@ -1995,6 +1995,11 @@ impl Catalog {
             .ok_or_else(|| self.unavailable_reason(&key))
     }
 
+    /// Whether the exact item can be used, so an error can say that an address names another kind.
+    pub(crate) fn has(&self, reference: &Reference, kind: Kind) -> bool {
+        self.exact(reference, kind).is_ok()
+    }
+
     /// Explain why an exact revision is not in the index. When an enabled, available source
     /// holds a file that declared this identity but failed validation, the message carries that
     /// file's diagnostic (for example a non-canonical quantity); otherwise it only names the

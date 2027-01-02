@@ -8,7 +8,7 @@ use crate::{
             Reference, Requirement,
             tolerance::{self, TOLERANCE},
         },
-        sources::{manufacturer_digest, part_digest},
+        sources::{Kind, manufacturer_digest, part_digest},
     },
     schematic::{self, Point},
 };
@@ -217,6 +217,34 @@ fn requested_layout(symbol: &crate::schematic::SymbolDefinition, params: &Value)
     Ok((units, positions))
 }
 impl Session {
+    /// Why [`crate::PLACE_SYMBOL`] found no symbol at an address. A part there is placed by another
+    /// command, which the message names.
+    pub(crate) fn unknown_symbol(&self, library: &str, id: &str, revision: Option<u32>) -> String {
+        let part = revision.is_some_and(|revision| self.libraries.has(&Reference { library: library.into(), id: id.into(), revision }, Kind::Part));
+        if part { format!("{library}/{id} is a part, not a symbol; place it with {PLACE_PART}") } else { "unknown symbol definition".into() }
+    }
+
+    /// Why [`crate::PLACE_SYMBOL`] refused the `digest` of a symbol: it belongs to the part with the
+    /// same address, which another command places, or the symbol has changed since the search.
+    pub(crate) fn changed_symbol(&self, library: &str, id: &str, revision: Option<u32>, digest: Option<&str>) -> String {
+        let part = revision.and_then(|revision| self.libraries.resolve_part(&Reference { library: library.into(), id: id.into(), revision }).ok());
+        if part.is_some_and(|part| digest == Some(part_digest(part).as_str())) {
+            format!("the digest is that of the part {library}/{id}, not of the symbol; place the part with {PLACE_PART}")
+        } else {
+            "symbol content changed; search the library again".into()
+        }
+    }
+
+    /// The reverse of [`Self::unknown_symbol`]: `reason` why there is no part, unless a symbol has
+    /// that address.
+    fn unknown_part(&self, reference: &Reference, reason: String) -> String {
+        if !self.libraries.has(reference, Kind::Part) && self.libraries.has(reference, Kind::Symbol) {
+            format!("{}/{} is a symbol, not a part; place it with {}", reference.library, reference.id, crate::PLACE_SYMBOL)
+        } else {
+            reason
+        }
+    }
+
     /// Build an isolated ordinary symbol/assignment transaction, then publish its complete result once.
     pub(crate) fn place_library_part(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -225,7 +253,8 @@ impl Session {
             id: params["definition"].as_str().unwrap_or_default().into(),
             revision: params["definition_revision"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
         };
-        let resolved = self.libraries.resolve_part(&reference).map_err(CommandError::InvalidParams)?.clone();
+        let resolved =
+            self.libraries.resolve_part(&reference).map_err(|reason| CommandError::InvalidParams(self.unknown_part(&reference, reason)))?.clone();
         if params["definition_digest"].as_str() != Some(part_digest(&resolved).as_str()) {
             return Err(CommandError::InvalidParams("Part or one of its dependencies changed; inspect the catalog again.".into()));
         }

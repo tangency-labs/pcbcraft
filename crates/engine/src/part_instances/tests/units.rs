@@ -33,6 +33,47 @@ fn place(session: &mut Session, params: &Json, extra: Json) -> Result<Json, Comm
     session.execute(PLACE_PART, &params)
 }
 
+/// A part given to `schematic.place_symbol` and a symbol given to `schematic.place_part` are refused
+/// with the command that places them, also when a symbol and a part share an ID, and nothing is
+/// placed. A record that does not exist, and a digest that fits neither, keep their own reasons.
+#[test]
+fn a_record_of_the_other_kind_is_refused_with_the_command_that_places_it() {
+    let (mut session, part) = amplifier();
+    let revision = session.revision();
+    let refused = |session: &mut Session, command: &str, params: &Json, extra: Json| {
+        let mut params = params.clone();
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        params["expected_revision"] = json!(session.revision());
+        session.execute(command, &params).unwrap_err().to_string()
+    };
+    // The symbol with the part's ID and revision is found, but the digest is the part's.
+    let error = refused(&mut session, crate::PLACE_SYMBOL, &part, json!({}));
+    assert!(error.contains("the part parts-demo/dual-amplifier") && error.contains(PLACE_PART), "{error}");
+    let error = refused(&mut session, crate::PLACE_SYMBOL, &part, json!({"definition_digest":"0".repeat(64)}));
+    assert!(error.contains("symbol content changed"), "{error}");
+
+    let reference = Reference { library: "basic-components".into(), id: "smd-capacitor-0402".into(), revision: 1 };
+    let digest = sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let capacitor = json!({"library":reference.library,"definition":reference.id,"definition_digest":digest});
+    let error = refused(&mut session, crate::PLACE_SYMBOL, &part, capacitor);
+    assert!(error.contains("basic-components/smd-capacitor-0402 is a part, not a symbol") && error.contains(PLACE_PART), "{error}");
+    let error = refused(&mut session, crate::PLACE_SYMBOL, &part, json!({"definition":"missing"}));
+    assert!(error.contains("unknown symbol definition"), "{error}");
+
+    let resistor = session.libraries.latest_symbol("basic-components", "resistor").unwrap();
+    let symbol = json!({"library":"basic-components","definition":"resistor","definition_revision":resistor.revision});
+    let error = refused(&mut session, PLACE_PART, &part, symbol);
+    assert!(error.contains("basic-components/resistor is a symbol, not a part") && error.contains(crate::PLACE_SYMBOL), "{error}");
+    let error = refused(&mut session, PLACE_PART, &part, json!({"definition":"missing"}));
+    assert!(error.contains("Unavailable Part parts-demo/missing r1."), "{error}");
+
+    assert_eq!(session.revision(), revision);
+    assert!(session.project().unwrap().all_symbols().next().is_none());
+    place(&mut session, &part, json!({})).unwrap();
+}
+
 /// No two placed symbol bodies share any area.
 fn assert_no_overlaps(session: &Session) {
     let symbols: Vec<_> = session.project().unwrap().all_symbols().collect();

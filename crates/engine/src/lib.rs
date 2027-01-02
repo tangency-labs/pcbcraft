@@ -13527,12 +13527,12 @@ impl Session {
                     Some(revision) => self.libraries.symbol(library, id, revision),
                     None => self.libraries.latest_symbol(library, id),
                 }
-                .ok_or_else(|| CommandError::NotFound("unknown symbol definition".into()))?;
+                .ok_or_else(|| CommandError::NotFound(self.unknown_symbol(library, id, revision)))?;
                 if !legacy
                     && params["definition_digest"].as_str()
                         != Some(library::sources::symbol_digest(&definition).map_err(CommandError::InvalidParams)?.as_str())
                 {
-                    return Err(CommandError::InvalidParams("symbol content changed; search the library again".into()));
+                    return Err(CommandError::InvalidParams(self.changed_symbol(library, id, revision, params["definition_digest"].as_str())));
                 }
                 self.created = Some(Created::Symbol(self.place_symbol_from(definition, params, true)?));
             }
