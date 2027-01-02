@@ -293,8 +293,11 @@ sources explicitly, and makes no compatibility or adoption decision; see
 [query available revisions](../libraries/native-library-sources.md#query-available-revisions).
 Reviewed [adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
 moves chosen instances to a newer revision as one undoable edit: a plain symbol may
-change its drawing, name and default value while every connection stays the same, and a
-generic part may change its name, redraw its own symbol under the same rule and bring 3D models for its packages. Use `library.preview_adoption` and
+change its drawing, name and default value while every existing connection stays the same,
+and may append units that start unplaced (with new terminals only when no footprint is
+assigned); a generic part may change its name, adopt a newer compatible revision of its own
+symbol (including appended units whose added terminals are mapped to previously unconnected
+pads in every package variant) and bring 3D models for its packages. Use `library.preview_adoption` and
 `library.apply_adoption` or the Parts Library review.
 [Preview footprint pad changes](../libraries/native-library-sources.md#preview-footprint-pad-changes)
 reports altered pads and lost contact for straight and circular track ends and

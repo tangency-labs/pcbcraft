@@ -8,6 +8,7 @@ pub(crate) mod wiring;
 
 pub mod align;
 mod connections;
+pub(crate) use connections::Appended;
 pub mod fields;
 pub mod label_pins;
 pub mod net_changes;

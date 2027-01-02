@@ -506,6 +506,29 @@ fn adoption_review_names_the_package_of_a_changed_model() {
     assert!(field.right() < before.left() && before.right() < after.left());
 }
 
+/// Appended units and terminals are listed in the review so users see what starts unplaced.
+#[test]
+fn adoption_review_lists_added_units_and_terminals() {
+    let report = json!({"changes":[{"reference":"U1","from":{"revision":1},"to":{"library":"demo","id":"part","revision":2},
+        "fields":[],"drawing_changed":true,"added_units":["unit-b","unit-c"],"added_terminals":["3","4"]}]});
+    let mut h = Harness::new_ui_state(
+        move |ui, ready| {
+            if *ready {
+                super::adoption::show_report(ui, &report);
+            } else {
+                pcbcraft_chrome::fonts::install(ui.ctx());
+                *ready = true;
+            }
+        },
+        false,
+    );
+    h.run();
+    h.get_by_label("U1: demo/part r1 → r2");
+    h.get_by_label("Added units (unplaced): unit-b, unit-c");
+    h.get_by_label("Added terminals: 3, 4");
+    h.get_by_label("Drawing changed; existing pins and connection points stay the same.");
+}
+
 /// A source with no newer revision gives an explicit empty state and no reviewable rows.
 #[test]
 fn adoption_review_states_when_no_supported_update_is_loaded() {

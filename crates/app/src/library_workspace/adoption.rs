@@ -357,7 +357,7 @@ impl Review {
             return;
         }
         let Some(list_revision) = self.list_revision else { return };
-        ui.add(egui::Label::new("Choose instances to review their updates. Connections always stay the same.").wrap());
+        ui.add(egui::Label::new("Choose instances to review their updates. Existing connections stay the same.").wrap());
         if self.candidates.is_empty() {
             ui.label("No supported updates from loaded sources.");
         } else {
@@ -511,7 +511,7 @@ fn show_changes(ui: &mut egui::Ui, id_salt: &str, section_title: Option<&str>, r
 }
 
 /// Render one part's grouped change card: reference and revision header, wrapped publisher
-/// notes, optional drawing notice, and aligned Field / Before / After columns.
+/// notes, appended units and terminals, drawing notice, and Field / Before / After columns.
 fn show_change_row(ui: &mut egui::Ui, report: &Value, row: &Value) {
     let text = |key: &str| row[key].as_str().unwrap_or_default();
     let pin = &row["to"];
@@ -538,10 +538,13 @@ fn show_change_row(ui: &mut egui::Ui, report: &Value, row: &Value) {
         })
         .collect();
     let note_slice = publisher_notes_after_pin(report, row);
+    let additions = |key: &str| row[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    let units = additions("added_units");
+    let terminals = additions("added_terminals");
     library_adoption::change_card(
         ui,
         &header,
-        row["drawing_changed"] == true,
+        row["drawing_changed"] == true && units.is_empty(),
         |ui| {
             let mut offset = note_page_offset(ui, report, row, note_slice.len());
             if note_slice.len() > CHANGES_PER_PAGE {
@@ -554,6 +557,15 @@ fn show_change_row(ui: &mut egui::Ui, report: &Value, row: &Value) {
             }
             let notes: Vec<_> = note_slice.iter().skip(offset).take(CHANGES_PER_PAGE).filter_map(parse_note_entry).collect();
             library_adoption::notes_box(ui, &notes);
+            if !units.is_empty() {
+                ui.add(egui::Label::new(format!("Added units (unplaced): {units}")).wrap());
+                if !terminals.is_empty() {
+                    ui.add(egui::Label::new(format!("Added terminals: {terminals}")).wrap());
+                }
+                if row["drawing_changed"] == true {
+                    ui.add(egui::Label::new("Drawing changed; existing pins and connection points stay the same.").wrap());
+                }
+            }
         },
         &fields,
     );
