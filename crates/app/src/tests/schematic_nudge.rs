@@ -358,6 +358,79 @@ fn arrows_shift_a_net_label_picked_up_with_m() {
     assert_eq!(h.state().session.project().unwrap().net_labels()[0].at, shifted(target, -step, 0));
 }
 
+/// Press an arrow and let the app adjust the next frame's raw input, as the windowing layer does.
+fn press_arrow(h: &mut Harness<'_, PcbApp>, modifiers: Modifiers, key: Key) {
+    h.key_press_modifiers(modifiers, key);
+    h.run();
+    let ctx = h.ctx.clone();
+    let mut raw = egui::RawInput { focused: true, ..Default::default() };
+    eframe::App::raw_input_hook(h.state_mut(), &ctx, &mut raw);
+    h.input_mut().events.extend(raw.events);
+    h.run();
+}
+
+/// Open a label form with `key`, name the label and confirm with Enter, so its preview follows the cursor.
+fn name_label(h: &mut Harness<'_, PcbApp>, key: Key, field: &str, name: &str) {
+    h.key_press(key);
+    h.run();
+    h.get_by_label(field).type_text(name);
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_some(), "the preview of {name} follows the cursor");
+}
+
+/// Labels are named, moved and placed without the mouse: the preview follows the arrows, Enter
+/// places it there, and the cursor stays for the next one two steps below.
+#[test]
+fn arrows_move_the_cursor_while_and_after_placing_labels() {
+    let mut h = empty_editor();
+    h.state_mut().parts.set_repeat(false);
+    let step = h.state().views.active.camera.snap_nm();
+    let start = grid(6, -4);
+    h.hover_at(screen(&h, start) + egui::vec2(2., 1.));
+    h.run();
+    name_label(&mut h, Key::H, "Name", "DATA");
+    let revision = h.state().session.revision();
+    press_arrow(&mut h, Modifiers::NONE, Key::ArrowRight);
+    press_arrow(&mut h, Modifiers::SHIFT, Key::ArrowDown);
+    assert_eq!(h.state().session.revision(), revision, "moving the cursor edits nothing");
+    h.key_press(Key::Enter);
+    h.run();
+    let first = shifted(start, step, 10 * step);
+    assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, first);
+    for _ in 0..2 {
+        press_arrow(&mut h, Modifiers::NONE, Key::ArrowDown);
+    }
+    name_label(&mut h, Key::L, "Net name", "CLK");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0].at, shifted(first, 0, 2 * step));
+}
+
+/// A new symbol follows the cursor moved by the arrows, and a cursor that leaves the view pans it.
+#[test]
+fn arrows_move_the_cursor_with_a_new_symbol_and_pan_at_the_edge() {
+    let mut h = empty_editor();
+    h.state_mut().parts.set_repeat(false);
+    let step = h.state().views.active.camera.snap_nm();
+    click(&mut h, "Add symbol (A)");
+    select_symbol(&mut h, "Resistor");
+    let start = grid(0, 0);
+    h.hover_at(screen(&h, start));
+    h.run();
+    for _ in 0..12 {
+        press_arrow(&mut h, Modifiers::SHIFT, Key::ArrowRight);
+    }
+    let target = shifted(start, 120 * step, 0);
+    assert!(h.get_by_label("Schematic canvas").rect().contains(screen(&h, target)), "the view follows the cursor");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(first_symbol(&h), target);
+}
+
 /// Where the last frame drew a schematic text.
 fn drawn_text(h: &Harness<'_, PcbApp>, wanted: &str) -> Vec<egui::Pos2> {
     /// Collect the positions of matching texts, also inside nested shape lists; other shapes are skipped.

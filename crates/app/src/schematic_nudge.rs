@@ -37,6 +37,24 @@ fn has_arrows(ui: &Ui) -> bool {
     })
 }
 
+/// Take this frame's arrow presses, repeats included, as steps in the order they were pressed.
+fn take_steps(ui: &Ui, grid_nm: i64) -> Vec<Point> {
+    ui.input_mut(|input| {
+        let mut steps = Vec::new();
+        input.events.retain(|event| match *event {
+            Event::Key { key, modifiers, pressed: true, .. } => match arrow_step(key, modifiers, grid_nm) {
+                Some(step) => {
+                    steps.push(step);
+                    false
+                }
+                None => true,
+            },
+            _ => true,
+        });
+        steps
+    })
+}
+
 impl PcbApp {
     /// Whether an item may be picked up later in this frame: no tool holds one yet, and Move was
     /// requested or a Move or Grab key still waits for the canvas. Arrows of this frame then
@@ -53,15 +71,15 @@ impl PcbApp {
     /// repeats included, and keeps the travel until a click places it or Escape cancels it.
     /// Without a tool, the selection moves through `schematic.move_items` with its contacts kept,
     /// as Grab keeps them; a refusal shows its reason (offering the net-join review M offers)
-    /// and ends the burst. Successive repeats of the held key extend one undo step. Other tools,
-    /// a paste or duplicate preview, a selected wire segment and an empty selection leave the arrows
-    /// alone. Releases always pass through.
+    /// and ends the burst. Successive repeats of the held key extend one undo step. With an empty
+    /// selection, another tool such as a placement, or a paste or duplicate preview, the arrows move the
+    /// cursor itself (see `keyboard_cursor`), unless a mouse button is down. A selected wire segment
+    /// leaves the arrows alone. Releases always pass through.
     pub(super) fn schematic_nudge(&mut self, ui: &Ui, rect: Rect, input_enabled: bool) {
         let eligible = input_enabled
             && ui.rect_contains_pointer(rect)
             && !ui.ctx().egui_wants_keyboard_input()
             && self.views.active.schematic.text_edit.is_none()
-            && !self.views.active.schematic.clipboard.active()
             && !ui.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(false))));
         if !eligible {
             self.views.active.schematic.nudge = State::default();
@@ -75,29 +93,20 @@ impl PcbApp {
         if let Some(tool) = self.views.active.schematic.tool.as_mut() {
             self.views.active.schematic.nudge = State::default();
             // A zero step changes nothing; it asks whether this tool moves existing items.
-            if !tool.nudge(crate::schematic_canvas::NO_NUDGE) {
+            if tool.nudge(crate::schematic_canvas::NO_NUDGE) {
+                for step in take_steps(ui, grid) {
+                    tool.nudge(step);
+                }
                 return;
             }
-            let steps = ui.input_mut(|input| {
-                let mut steps = Vec::new();
-                input.events.retain(|event| match *event {
-                    Event::Key { key, modifiers, pressed: true, .. } => match arrow_step(key, modifiers, grid) {
-                        Some(step) => {
-                            steps.push(step);
-                            false
-                        }
-                        None => true,
-                    },
-                    _ => true,
-                });
-                steps
-            });
-            for step in steps {
-                tool.nudge(step);
-            }
-            return;
         }
-        self.idle_schematic_nudge(ui, grid);
+        let schematic = &self.views.active.schematic;
+        let selected = !schematic.selection.is_empty() || schematic.selected_hierarchy.is_some() || schematic.selected_leg.is_some();
+        if schematic.tool.is_none() && !schematic.clipboard.active() && selected {
+            self.idle_schematic_nudge(ui, grid);
+        } else if !ui.input(|i| i.pointer.any_down()) {
+            self.move_keyboard_cursor(ui, rect, take_steps(ui, grid));
+        }
     }
 
     /// Nudge the idle selection for this frame's arrow events, as `schematic_nudge` describes.
