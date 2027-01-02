@@ -154,7 +154,8 @@ label's ID).
   it goes to the grid point on the outline nearest its moved position, as a direct
   pin drag places it, so it slides along its edge, jumps to another edge when that
   edge is nearer, never lands on a corner, and stays put when the group moves
-  straight away from the sheet. The pin becomes an explicitly placed pin, as after
+  straight away from the sheet. A pin that is off the grid, as on a sheet moved by a
+  finer snap, keeps its offset and slides by whole grid steps. The pin becomes an explicitly placed pin, as after
   **Move Sheet Pin**. A pin whose sheet symbol is also selected moves with the
   sheet instead. A move that puts two pins of one sheet on the same point is
   refused, and so is one that lands a pin on another net unless `join_nets` is true.

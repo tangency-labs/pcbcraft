@@ -662,6 +662,7 @@ impl PcbApp {
                 definition: edit.definition.clone(),
                 unit,
                 component: Some(edit.component.clone()),
+                all_units: false,
                 part: None,
                 value: edit.value.clone(),
                 revision: self.session.revision(),

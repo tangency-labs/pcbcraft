@@ -302,7 +302,11 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         add(finding.severity, finding.rule, "wire end", Some((finding.appearance.sheet, finding.appearance.at)));
     }
     for finding in report.bus().into_iter().flat_map(|report| &report.findings) {
-        let what = if finding.names.is_empty() { finding.object.clone() } else { format!("{} ({})", finding.object, finding.names.join(", ")) };
+        let mut what = if finding.names.is_empty() { finding.object.clone() } else { format!("{} ({})", finding.object, finding.names.join(", ")) };
+        if let Some(message) = &finding.message {
+            what.push_str(" · ");
+            what.push_str(message);
+        }
         add(finding.severity, finding.rule, &what, Some((finding.sheet, finding.at)));
     }
     for finding in report.hierarchy_pairing().into_iter().flat_map(|report| &report.findings) {

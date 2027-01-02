@@ -1236,7 +1236,9 @@ fn tuning_toward_a_group_checks_the_member_before_the_target() {
     let error = tune(&mut session, track, &unrouted);
     assert!(error.contains("the member's length is not_connected"), "the member is named before the target: {error}");
     let error = tune(&mut session, track, &routed);
-    assert!(error.contains("has no target length"), "{error}");
+    let name = session.project().unwrap().matching_groups().iter().find(|row| json!(row.id) == group).unwrap().name.clone();
+    assert!(error.contains(&format!("matching group {name} has no target length: net ")), "the group is named: {error}");
+    assert!(error.contains("is not measured (no routed copper joins the two pads), so the longest member"), "the member and reason: {error}");
 
     // With both members routed the target is known; a member already within tolerance is
     // refused as such.

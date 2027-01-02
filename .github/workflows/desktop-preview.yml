@@ -29,6 +29,10 @@ env:
 jobs:
   package:
     name: Package ${{ matrix.platform }}
+    # The fork's Linux containers and Mac VM share physical memory.
+    concurrency:
+      group: ${{ github.repository == 'travle1/pcbcraft' && ((matrix.platform == 'macos-universal' && vars.CI_RUNNER_MACOS_RELEASE == 'pcbcraft-mac') || (matrix.platform == 'linux-x86_64' && inputs.linux-runner == 'pcbcraft-linux-packages')) && 'pcbcraft-local-native' || format('desktop-preview-{0}-{1}', github.run_id, matrix.platform) }}
+      queue: max
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || (matrix.platform == 'macos-universal' && vars.CI_RUNNER_MACOS_RELEASE) || (matrix.platform == 'linux-x86_64' && inputs.linux-runner) || matrix.hosted }}
     timeout-minutes: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.platform != 'macos-universal' && 60 || matrix.platform == 'macos-universal' && 330 || 150 }}
     strategy:
@@ -57,13 +61,18 @@ jobs:
           "$HOME/package-python/bin/python" -c 'import tomllib'
           echo "$HOME/package-python/bin" >> "$GITHUB_PATH"
           echo "CARGO_TARGET_DIR=$HOME/pcbcraft-target" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+          # Compiling the engine and app together can exhaust the 10 GiB runner.
+          echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
       - name: Prepare persistent Mac build directory
         if: runner.os == 'macOS' && runner.environment == 'self-hosted'
         shell: bash
         run: |
           python -c 'import tomllib'
           echo "CARGO_TARGET_DIR=$HOME/Library/Caches/pcbcraft-actions/target" >> "$GITHUB_ENV"
+          # The Mac VM has resumed uploads after 31 minutes without chunk progress.
+          # Keep one chunk in flight and allow 35 minutes for a slow transfer.
+          echo "ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY=1" >> "$GITHUB_ENV"
+          echo "ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS=2100000" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         if: runner.environment != 'self-hosted' || (runner.os != 'macOS' && runner.name != 'pcbcraft-linux-packages')

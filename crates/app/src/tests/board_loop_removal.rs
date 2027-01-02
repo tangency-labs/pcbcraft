@@ -1171,7 +1171,8 @@ fn check_explicit_finish(settled: bool, double: bool, automatic: bool, via_polic
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// Rounded copper survives cleanup and a single undo restores the original path.
+/// Rounded copper survives cleanup, the joints with the trunk are rounded and drawn before the
+/// last click, and a single undo restores the original path.
 #[test]
 fn rounded_replacement_previews_and_commits_in_one_undo() {
     for automatic in [true, false] {
@@ -1194,12 +1195,16 @@ fn rounded_replacement_previews_and_commits_in_one_undo() {
             h.hover_at(at(&h, b));
             wait_for_loop_preview(&mut h);
             assert!(!h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap().removed_segments.is_empty());
+            let joints = h.state().views.active.board.tracks.joint_preview_for_test().unwrap();
+            assert_eq!(joints.arcs.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>(), [0, 3]);
+            assert!(joints.shortened.is_empty(), "the trunk is split, so its ends come with the removal preview");
             click_route(&mut h, b);
         } else {
             click_route_with_modifiers(&mut h, b, Modifiers::ALT | Modifiers::SHIFT);
         }
         assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
-        assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().len(), 2);
+        assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().len(), 4, "two bends and two joints");
+        assert!(tracks(&h).iter().all(|t| ![t.start, t.end].iter().any(|end| [a, b].contains(end))), "both joints left their corner");
         assert!(!tracks(&h).iter().any(|t| t.start.y_nm == a.y_nm && t.end.y_nm == a.y_nm && t.start.x_nm < b.x_nm && t.end.x_nm > a.x_nm));
         h.state_mut().run("edit.undo", &json!({}));
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);

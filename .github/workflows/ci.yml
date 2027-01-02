@@ -112,6 +112,10 @@ jobs:
   linux-tests:
     needs: changes
     if: needs.changes.outputs.native == 'true'
+    # The fork's Linux containers and Mac VM share physical memory.
+    concurrency:
+      group: ${{ github.repository == 'travle1/pcbcraft' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.CI_RUNNER_LINUX_NATIVE == 'pcbcraft-linux' && 'pcbcraft-local-native' || format('ci-linux-tests-{0}', github.run_id) }}
+      queue: max
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.CI_RUNNER_LINUX_NATIVE || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 90 }}
     env:
@@ -220,6 +224,10 @@ jobs:
   macos-tests:
     needs: changes
     if: needs.changes.outputs.macos == 'true' && (vars.CI_RUNNER_MACOS != 'pcbcraft-mac' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    # The fork's Linux containers and Mac VM share physical memory.
+    concurrency:
+      group: ${{ github.repository == 'travle1/pcbcraft' && vars.CI_RUNNER_MACOS == 'pcbcraft-mac' && 'pcbcraft-local-native' || format('ci-macos-tests-{0}', github.run_id) }}
+      queue: max
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-6vcpu-macos-15' || vars.CI_RUNNER_MACOS || 'macos-latest' }}
     # Cold builds on the fork's standard Intel runner can exceed 150 minutes before tests start.
     timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && (vars.CI_RUNNER_MACOS == 'macos-26-intel' || vars.CI_RUNNER_MACOS == 'pcbcraft-mac') && 330 || 150 }}

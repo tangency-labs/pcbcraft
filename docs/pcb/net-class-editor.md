@@ -17,6 +17,13 @@ class authors that value. Inputs accept the shared length syntax, including expl
 the selected display unit rounds the text. **Save class** creates or updates one
 stable class identity in one undoable transaction.
 
+**Delete class…** removes the chosen class. An unused class is deleted at once. For a class
+that nets use, choose another class under **Move them to…** and then **Move and delete**, or
+**Keep class**. Nets that used the class in retained history count too. Either way it is one
+Undo step. The class stays, with the reason shown, while a class-to-class clearance or a
+[design rule](design-rules.md) names it. Two classes may share a name; a note under
+**Class name** points that out.
+
 Routing, zone refill, clearance queries and DRC honor
 [class-to-class copper spacing](../formats/net-classes.md#class-to-class-clearance)
 set with `clearance_to`. A 6 mm minimum between A and B works in both directions
@@ -34,12 +41,19 @@ Select a schematic wire or net label, or PCB tracks/vias, and use **Net rules…
 in Properties to open **Effective net rules**. Alternatively, search the chooser for a
 current supported net. [Shared readable names](../schematic/net-labels.md#generated-names-and-copper-labels) help browsing; typed component, occurrence
 and net identities determine the target. Select the complete set of classes and
-choose **Assign classes**. Clearing all boxes removes the assignment. A previously
+choose **Assign classes**. Schematic Properties also lists the assigned classes of the
+selected wire's or label's net below **Net rules…**. Clearing all boxes removes the assignment. A previously
 derived net is promoted only when a nonempty assignment is saved.
 
 In the standalone Rules window, **Net color…** edits the board's personal
 color for a selected net with an active persistent ID. The color picker
 returns to **Effective net rules** and retains any pending class choices.
+
+**New class** puts the cursor in **Class name**. In the standalone window **Cancel** drops
+the page's unsaved changes and keeps Rules open; once nothing is unsaved the same button
+says **Close** and closes it. The title bar's X and Escape always close the window. Drag its
+left, right or bottom edge, or a bottom corner, to resize it; it reopens at that size for
+the rest of the session.
 
 The page shows **Effective value** and **Active source**, with conflicts above the
 dimension rows. Changed checkboxes show an **Unsaved assignment preview** with

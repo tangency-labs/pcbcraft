@@ -176,7 +176,7 @@ fn group_baseline(project: &Project, view: BoardView<'_>, params: &Value, pair: 
     for track in tracks {
         single::on_member_path(project, view, &copper, measured, track)?;
     }
-    let (target_nm, tolerance_nm) = single::group_target(id, &report, length_nm)?;
+    let (target_nm, tolerance_nm) = single::group_target(group, &report, &lengths, length_nm)?;
     if let Some(shared) = single::moving_target(group, &lengths, &member, length_nm, tolerance_nm, &tracks) {
         return Err(CommandError::InvalidParams(format!(
             "a track of the pair is, or may be, also on the longer member {}, which would lengthen by the same amount; tune a run that only this pair uses",
