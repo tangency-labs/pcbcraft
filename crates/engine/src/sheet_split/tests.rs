@@ -1001,3 +1001,108 @@ fn split_wires_keep_their_order_through_a_save_and_reopen() {
     let reopened = crate::persistence::decode_documents(&documents).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), documents);
 }
+
+/// The new sheet's paper lies around the moved circuit wherever that was on the parent, without
+/// moving it. A merge then puts every part back where it was.
+#[test]
+fn split_places_the_paper_around_the_moved_circuit() {
+    for (x, y) in [(0, 0), (160 * GRID_NM, 120 * GRID_NM), (-200 * GRID_NM, 90 * GRID_NM)] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        let sheet = s.project().unwrap().sheet_target();
+        let parts = [resistor(&mut s, x, y), resistor(&mut s, x, y + 10 * GRID_NM)];
+        let outside = resistor(&mut s, x - 60 * GRID_NM, y);
+        connect(&mut s, pin(&parts[0], "2"), pin(&parts[1], "2"));
+        connect(&mut s, pin(&parts[0], "1"), pin(&outside, "2"));
+        let places = |s: &Session| {
+            s.project().unwrap().all_symbols().map(|symbol| (symbol.id(), symbol.position)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = places(&s);
+
+        apply(&mut s, SPLIT, json!({"items":{"symbols":parts,"wires":[]},"name":"Edge"}));
+        assert_eq!(places(&s), before);
+        let child = sheet_named(&s, "Edge");
+        let view = s.project().unwrap().for_sheet(child).unwrap();
+        let [low, high] = view.page().unwrap().corners();
+        let [min, max] = view.drawing_bounds().unwrap();
+        assert!(
+            low.x_nm < min.x_nm && low.y_nm < min.y_nm && high.x_nm > max.x_nm && high.y_nm > max.y_nm,
+            "{low:?} {high:?} around {min:?} {max:?}"
+        );
+        assert_eq!((low.x_nm % GRID_NM, low.y_nm % GRID_NM), (0, 0));
+
+        apply(&mut s, MERGE, json!({"sheet":child.id()}));
+        assert_eq!(places(&s), before);
+        assert_eq!(s.project().unwrap().sheet_target(), sheet);
+    }
+}
+
+/// A long note that moves along is measured by its lettering, so it ends on the new paper too.
+#[test]
+fn split_paper_holds_a_long_note() {
+    for (align, rotation) in [("start", 0), ("end", 0), ("start", 90)] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        let part = resistor(&mut s, 0, 0);
+        let note = "Fit this resistor only when the cable is longer than two metres and its far end has no termination of its own";
+        apply(
+            &mut s,
+            crate::sheet_text::ADD,
+            json!({"text":note,"height_nm":2_540_000,"x_nm":0,"y_nm":10 * GRID_NM,"align":align,"rotation":rotation}),
+        );
+        let text = s.project().unwrap().texts()[0].object_id();
+        apply(&mut s, SPLIT, json!({"items":{"symbols":[part],"wires":[],"texts":[text]},"name":"Note"}));
+        let view = s.project().unwrap().for_sheet(sheet_named(&s, "Note")).unwrap();
+        let [low, high] = view.page().unwrap().corners();
+        let ink: Vec<Point> = view.texts()[0].graphics().iter().flat_map(|line| line.paths()).flatten().collect();
+        assert!(
+            ink.iter().any(|p| (p.x_nm - view.texts()[0].at.x_nm).abs().max((p.y_nm - view.texts()[0].at.y_nm).abs()) > 150_000_000),
+            "a long note"
+        );
+        assert!(
+            ink.iter().all(|p| (low.x_nm..=high.x_nm).contains(&p.x_nm) && (low.y_nm..=high.y_nm).contains(&p.y_nm)),
+            "{align} {rotation}: the lettering leaves {low:?} {high:?}"
+        );
+    }
+}
+
+/// Narrow letters count at their drawn width, not at an estimated one: paper that holds the part and
+/// the note is not missed by measuring the note too wide.
+#[test]
+fn split_paper_measures_narrow_notes_as_drawn() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let at = Point { x_nm: -480 * GRID_NM, y_nm: 0 };
+    let part = resistor(&mut s, at.x_nm, at.y_nm);
+    apply(&mut s, crate::sheet_text::ADD, json!({"text":"i".repeat(128),"height_nm":10_000_000,"x_nm":0,"y_nm":0,"align":"start","rotation":0}));
+    let text = s.project().unwrap().texts()[0].object_id();
+    apply(&mut s, SPLIT, json!({"items":{"symbols":[part],"wires":[],"texts":[text]},"name":"Narrow"}));
+    let view = s.project().unwrap().for_sheet(sheet_named(&s, "Narrow")).unwrap();
+    let [low, high] = view.page().unwrap().corners();
+    let ink = view.texts()[0].graphics().iter().flat_map(|line| line.paths()).flatten().map(|p| p.x_nm).max().unwrap();
+    assert!(low.x_nm <= at.x_nm && ink <= high.x_nm, "{low:?} {high:?} does not hold {at:?} and {ink}");
+}
+
+/// A reference placed far from its part and a long net name move along on the new paper too.
+#[test]
+fn split_paper_holds_far_fields_and_long_names() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let at = Point { x_nm: 80 * GRID_NM, y_nm: 0 };
+    let part = resistor(&mut s, at.x_nm, at.y_nm);
+    let far = Point { x_nm: -200_000_000, y_nm: 0 };
+    let layout = crate::schematic::fields::Layout { offset: Some(far), ..Default::default() };
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":part,"reference":"R1","value":"R","field_layout":{"reference":layout}}));
+    let name = "A_NET_NAME_THAT_RUNS_FAR_TO_THE_RIGHT_OF_ITS_ANCHOR_ON_THE_WIRE".repeat(2);
+    apply(&mut s, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":20 * GRID_NM,"rotation":0}));
+    let label = s.project().unwrap().net_labels()[0].object_id();
+    apply(&mut s, SPLIT, json!({"items":{"symbols":[part],"wires":[],"net_labels":[label]},"name":"Far"}));
+    let view = s.project().unwrap().for_sheet(sheet_named(&s, "Far")).unwrap();
+    let [low, high] = view.page().unwrap().corners();
+    let reference = Point { x_nm: at.x_nm + far.x_nm, y_nm: at.y_nm };
+    let end = Point { x_nm: at.x_nm + crate::schematic::place_fields::text_width(&name, GRID_NM), y_nm: 20 * GRID_NM };
+    assert_eq!(view.symbols()[0].position, at);
+    for p in [reference, end] {
+        assert!((low.x_nm..=high.x_nm).contains(&p.x_nm) && (low.y_nm..=high.y_nm).contains(&p.y_nm), "{p:?} is not on {low:?} {high:?}");
+    }
+}

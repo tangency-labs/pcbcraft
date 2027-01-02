@@ -390,6 +390,21 @@ impl Project {
         }
         bounds
     }
+
+    /// [`Self::drawing_bounds`] with all lettering: the exact strokes of notes, which a long line can
+    /// carry far past its anchor, and the estimated extent of symbol fields, label names and sheet
+    /// titles where they are drawn. Paper placed around a drawing uses these bounds, except in KiCad
+    /// import, whose placement stays as recorded.
+    pub(crate) fn lettered_bounds(&self) -> Option<[Point; 2]> {
+        let mut bounds = self.drawing_bounds();
+        let notes = self.texts().iter().flat_map(|text| text.resolved(self).graphics()).flat_map(|line| line.paths()).flatten();
+        for p in notes.chain(crate::schematic::place_fields::drawn_extent(self).into_iter().flatten()) {
+            let [min, max] = bounds.get_or_insert([p, p]);
+            *min = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
+            *max = Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) };
+        }
+        bounds
+    }
 }
 
 /// Give every sheet without paper the smallest paper around its drawing (see [`Page::around`]).
@@ -404,7 +419,7 @@ pub(crate) fn adopt(mut project: Arc<Project>) -> Arc<Project> {
         .sheets
         .iter()
         .zip(project.sheets())
-        .map(|(sheet, info)| sheet.page.unwrap_or_else(|| Page::around(project.for_sheet(info.target).and_then(|sheet| sheet.drawing_bounds()))))
+        .map(|(sheet, info)| sheet.page.unwrap_or_else(|| Page::around(project.for_sheet(info.target).and_then(|sheet| sheet.lettered_bounds()))))
         .collect();
     let before = (!project.net_registry.records.is_empty()).then(|| project.clone());
     let candidate = Arc::make_mut(&mut project);
