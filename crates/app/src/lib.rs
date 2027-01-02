@@ -98,6 +98,7 @@ mod inline_text;
 mod inspection_selection;
 mod issue_report;
 mod junction_detach;
+mod keyboard_cursor;
 pub mod keymap;
 #[cfg(not(target_arch = "wasm32"))]
 mod kicad_import_ui;
@@ -794,6 +795,8 @@ pub struct PcbApp {
     pointer: Option<pcbcraft_engine::schematic::Point>,
     /// The point being found this frame; it becomes `pointer` at the start of the next.
     pointer_next: Option<pcbcraft_engine::schematic::Point>,
+    /// The cursor while the arrow keys, not the mouse, place it.
+    keyboard_cursor: keyboard_cursor::State,
     /// Whether the browser's leave-page warning is on, once it has been set.
     #[cfg(target_arch = "wasm32")]
     leave_warning: Option<bool>,
@@ -3438,6 +3441,7 @@ impl PcbApp {
                 })
             })
             .inner;
+        self.show_keyboard_cursor(ui, canvas_rect);
         self.views.active.schematic.wire_draft.finish_requested = false;
         self.views.active.schematic.wire_draft.click_requested = None;
         if let (Some(source), Some(click)) = (source, click) {
@@ -5711,10 +5715,12 @@ fn pointer_on_canvas(ui: &Ui, camera: &schematic_canvas::Camera) -> Option<pcbcr
 }
 
 impl eframe::App for PcbApp {
-    /// Deliver authenticated synthetic input before egui builds its pointer/keyboard state.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        self.automation_input(ctx, input);
+    /// Deliver authenticated synthetic input and a cursor moved by the keyboard before egui builds
+    /// its pointer/keyboard state.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.automation_input(_ctx, input);
+        self.keyboard_cursor.deliver(input);
     }
     /// Service project files and timers here only if this integration pass has no UI callback.
     /// A painted pass services timers after explicit actions such as Open have run.

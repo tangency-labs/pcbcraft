@@ -175,6 +175,7 @@ impl Default for Panels {
             ribbon: 0,
             pointer: None,
             pointer_next: None,
+            keyboard_cursor: Default::default(),
             placed: false,
             properties: crate::arrangements::PanelState::default().properties,
         }

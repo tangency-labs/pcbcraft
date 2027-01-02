@@ -20,6 +20,13 @@ pub fn track(painter: &Painter, pointer: Pos2, target: Pos2, connected: bool) {
     drawing(painter, pointer, target, connected, s.cursor, s.background);
 }
 
+/// Draw the crosshair of a cursor moved by the keyboard, with its dot on the snapped `at`. The
+/// caller hides the system pointer.
+pub fn keyboard(painter: &Painter, at: Pos2) {
+    let t = Tokens::drawing();
+    drawing(painter, at, at, false, t.accent, t.canvas);
+}
+
 /// Draw the no-connect cursor with the cross centered on the active placement point.
 /// The caller hides the system arrow; this geometry never creates an electrical connection.
 pub fn no_connect(painter: &Painter, center: Pos2) {
