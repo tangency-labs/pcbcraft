@@ -65,6 +65,7 @@ mod cli_open;
 mod command_search;
 mod component_table;
 mod copy_layout;
+mod delete_drops_placement;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;

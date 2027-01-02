@@ -183,6 +183,31 @@ impl Tool {
         }
     }
 
+    /// Whether this is a new item that is not in the project yet and follows the pointer, so
+    /// Delete drops it. False while an existing item moves, and for the drawing tools, whose
+    /// started shape [`Tool::without_drawing`] drops.
+    pub(crate) fn places_new_item(&self) -> bool {
+        match self {
+            Self::NetLabel { label, .. } => label.id == 0,
+            Self::Hierarchy { id, .. } => id.is_none(),
+            Self::Text { .. } | Self::PlaceSymbol { .. } | Self::BusEntry { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The same drawing tool before its first click, when a wire, bus, line or rectangle has been
+    /// started. `None` when nothing is drawn yet and for every other tool.
+    pub(crate) fn without_drawing(&self) -> Option<Self> {
+        match self {
+            Self::Wire { revision, start: Some(_) } => Some(Self::Wire { revision: *revision, start: None }),
+            Self::Bus { revision, points } if !points.is_empty() => Some(Self::Bus { revision: *revision, points: Vec::new() }),
+            Self::Graphic { draft: crate::sheet_graphics::Draft::Draw { kind, points }, revision } if !points.is_empty() => {
+                Some(Self::Graphic { draft: crate::sheet_graphics::Draft::Draw { kind: *kind, points: Vec::new() }, revision: *revision })
+            }
+            _ => None,
+        }
+    }
+
     /// Return the revision used to reject stale canvas actions.
     pub(crate) fn revision(&self) -> u64 {
         match self {
