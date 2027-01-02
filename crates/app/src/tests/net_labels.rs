@@ -630,4 +630,5 @@ fn x_and_y_mirror_a_net_label_while_placing_and_after() {
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(side(&h), (true, false));
+    assert_eq!(h.state().session.project().unwrap().net_labels()[0].text, None);
 }

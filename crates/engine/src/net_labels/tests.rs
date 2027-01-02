@@ -601,3 +601,55 @@ fn mirroring_a_global_label_flips_its_direction() {
     label.mirror(MirrorAxis::Horizontal);
     assert_eq!(label, Label { rotation: 180, ..tag });
 }
+
+/// A name centred by hand keeps its alignment when the label turns, also at the automatic distance,
+/// and turning a mirrored label to the rotation it has leaves it alone.
+#[test]
+fn turning_leaves_a_centred_name_and_an_unchanged_rotation_alone() {
+    use schematic::{MirrorAxis, TextAlign};
+    let mut label = Label { id: 1, name: "SIG".into(), style: Style::Local, shape: None, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
+    let centred = schematic::fields::Layout { align: TextAlign::Middle, ..label.automatic_text() };
+    label.text = Some(centred.clone());
+    label.set_rotation(90);
+    assert_eq!(label.text, Some(centred));
+    for rotation in [0, 90, 180, 270] {
+        for axis in [MirrorAxis::Horizontal, MirrorAxis::Vertical] {
+            let start = Label { rotation, text: None, ..label.clone() };
+            let mut turned = start.clone();
+            for _ in 0..2 {
+                turned.set_rotation(turned.rotation);
+                turned.mirror(axis);
+            }
+            assert_eq!(turned, start, "{rotation} {axis:?}");
+        }
+    }
+}
+
+/// A layout that only repeats the automatic place is not stored, and the place a mirror chose goes
+/// when the label becomes a global tag. A name placed by hand stays through both.
+#[test]
+fn setting_a_label_drops_a_layout_that_says_nothing() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Mirror"})).unwrap();
+    apply(&mut s, ADD, json!({"name":"SIG","style":"local","x_nm":0,"y_nm":0,"rotation":0}));
+    let label = s.project().unwrap().net_labels()[0].clone();
+    let set = |s: &mut Session, style: &str, text: Option<schematic::fields::Layout>| {
+        let mut params = json!({"id":label.object_id(),"name":"SIG","style":style,"x_nm":0,"y_nm":0,"rotation":0});
+        if let Some(text) = text {
+            params["text"] = json!(text);
+        }
+        apply(s, SET, params);
+        s.project().unwrap().net_labels()[0].text.clone()
+    };
+    let automatic = label.automatic_text();
+    let below = schematic::fields::Layout { offset: Some(Point { x_nm: NAME_ALONG_NM, y_nm: G }), ..automatic.clone() };
+    let own = schematic::fields::Layout { offset: Some(Point { x_nm: 5 * G, y_nm: 0 }), ..automatic.clone() };
+    assert_eq!(set(&mut s, "local", Some(below.clone())), Some(below.clone()));
+    assert_eq!(set(&mut s, "local", Some(automatic)), None);
+    for resent in [None, Some(below.clone())] {
+        assert_eq!(set(&mut s, "local", Some(below.clone())), Some(below.clone()));
+        assert_eq!(set(&mut s, "global", resent), None);
+    }
+    assert_eq!(set(&mut s, "local", Some(own.clone())), Some(own.clone()));
+    assert_eq!(set(&mut s, "global", None), Some(own));
+}

@@ -100,18 +100,39 @@ impl Label {
     }
     /// Turn the label to `rotation`. A name that [`Self::mirror`] put on the other side of a local
     /// or bus label keeps its side and is aligned for the new rotation, so it still runs clear of
-    /// the anchor. Any other authored layout is left as it is.
+    /// the anchor. Any other authored layout is left as it is, and so is a label already turned so.
     pub fn set_rotation(&mut self, rotation: u16) {
-        self.rotation = rotation;
-        let automatic = self.automatic_text();
-        if self.style.global() {
+        if self.rotation == rotation {
             return;
         }
-        if let Some(text) = &mut self.text {
-            let beside = text.offset.is_some_and(|at| at.x_nm == NAME_ALONG_NM && at.y_nm.abs() == schematic::GRID_NM);
-            if beside && *text == (schematic::fields::Layout { offset: text.offset, align: text.align, ..automatic.clone() }) {
-                text.align = automatic.align;
+        self.rotation = rotation;
+        if !self.style.global() && self.mirrored_beside() {
+            let align = self.automatic_text().align;
+            if let Some(text) = &mut self.text {
+                text.align = align;
             }
+        }
+    }
+    /// Whether the stored layout is one that [`Self::mirror`] gives a local or bus name: beside the
+    /// label at the automatic distance, with nothing else set. A centred name was placed by hand.
+    fn mirrored_beside(&self) -> bool {
+        self.text.as_ref().is_some_and(|text| {
+            text.offset.is_some_and(|at| at.x_nm == NAME_ALONG_NM && at.y_nm.abs() == schematic::GRID_NM)
+                && text.align != schematic::TextAlign::Middle
+                && *text == (schematic::fields::Layout { offset: text.offset, align: text.align, ..Default::default() })
+        })
+    }
+    /// Drop a layout that says nothing: one that draws a local or bus name at its automatic place,
+    /// and, when a label `was` local or bus and becomes global, the place beside it that a mirror
+    /// chose, since a tag holds its name inside.
+    fn tidy_text(&mut self, was: Option<Style>) {
+        let idle = if self.style.global() {
+            was.is_some_and(|was| !was.global()) && self.mirrored_beside()
+        } else {
+            self.text.as_ref() == Some(&self.automatic_text())
+        };
+        if idle {
+            self.text = None;
         }
     }
     /// Reflect the label across one screen axis about its anchor, which stays where it is. The
@@ -565,7 +586,7 @@ impl Session {
             };
             let style: Style =
                 serde_json::from_value(params["style"].clone()).map_err(|_| CommandError::InvalidParams("unknown label style".into()))?;
-            let label = Label {
+            let mut label = Label {
                 id,
                 name: params["name"].as_str().unwrap_or_default().into(),
                 style,
@@ -579,6 +600,7 @@ impl Session {
                     .map_err(|e| CommandError::InvalidParams(format!("invalid text appearance: {e}")))?
                     .or_else(|| index.and_then(|i| project.net_labels[i].text.clone())),
             };
+            label.tidy_text(index.map(|i| project.net_labels[i].style));
             match index {
                 Some(index) if project.net_labels[index] == label => return Ok(()),
                 Some(index) => {
