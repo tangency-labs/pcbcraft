@@ -278,9 +278,18 @@ struct Contact {
 }
 
 impl Path<'_> {
-    /// Intersecting objects can share a new patch only if they already share a joint.
-    /// At an interior splice the entire cap belongs to the incident retained leg. At a
-    /// terminal require a common point on the original cap. Otherwise refuse ambiguity.
+    /// Prove a common point of both contours and the path cap. A positive margin
+    /// inscribes a disc in that contour; clip it to the cap and require the other
+    /// contour to reach it. Two separate hits on the same cap are not a witness.
+    fn share_cap(&self, a: &Contour, b: &Contour, at: Point) -> bool {
+        let (left, right) = (a.boundary_margin_nm(at), b.boundary_margin_nm(at));
+        left.max(right).min(self.radius) >= -left.min(right)
+    }
+
+    /// Each convex intersection of two objects and a shortcut leg must reach the
+    /// leg's incoming cap (walking from their common side). The first cap belongs
+    /// to the old path, even at an interior splice. At an elbow the next cap also
+    /// belongs to the preceding leg, so the shared patch cannot restart there.
     async fn add_contact(&self, contacts: &mut Vec<Contact>, contact: Contact, steps: &mut usize) -> Option<()> {
         for previous in contacts.iter() {
             contact_step(steps).await;
@@ -291,11 +300,14 @@ impl Path<'_> {
             if previous.side != Some(side) {
                 return None;
             }
-            let retained = [self.prefix, self.suffix][side];
-            if let &[terminal] = retained
-                && !(previous.contour.overlaps_segment(terminal, terminal, 0.) && contact.contour.overlaps_segment(terminal, terminal, 0.))
-            {
-                return None;
+            for leg in self.shortcut.windows(2) {
+                let copper = Contour::capsule(leg[0], leg[1], self.radius);
+                if previous.contour.gap(&copper) <= LENGTH_EPS_NM
+                    && contact.contour.gap(&copper) <= LENGTH_EPS_NM
+                    && !self.share_cap(&previous.contour, &contact.contour, leg[side])
+                {
+                    return None;
+                }
             }
         }
         contacts.push(contact);

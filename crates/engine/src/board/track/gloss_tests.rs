@@ -1552,6 +1552,11 @@ fn gloss_does_not_touch_a_branch_from_one_chain_end_near_the_other() {
 /// Assign ascending IDs along the requested walk. Only the path is selected; the remaining
 /// pairs model branches or obstacles and must survive preview and apply unchanged.
 fn gloss_walk(path: &[Point], reverse: bool, fixed: &[[Point; 2]], strength: &str) -> (Vec<Track>, Vec<Track>, Value) {
+    gloss_walk_with_width(path, reverse, fixed, DEFAULT_WIDTH_NM, strength)
+}
+
+/// Run the same preview and apply checks with a separate width for the retained tracks.
+fn gloss_walk_with_width(path: &[Point], reverse: bool, fixed: &[[Point; 2]], width: i64, strength: &str) -> (Vec<Track>, Vec<Track>, Value) {
     let mut s = tests::routed_fixture();
     set_clearance(&mut s, 20_000);
     let layer = tests::copper_layers(&s)[0];
@@ -1563,7 +1568,8 @@ fn gloss_walk(path: &[Point], reverse: bool, fixed: &[[Point; 2]], strength: &st
     }
     let legs = walk.windows(2).map(|p| [p[0], p[1]]).chain(fixed.iter().copied());
     for (i, [start, end]) in legs.enumerate() {
-        tracks.push(Track { id: Uuid::from_u128(i as u128 + 1), layer, width_nm: DEFAULT_WIDTH_NM, start, end, locked: false });
+        let width_nm = if i < path.len() - 1 { DEFAULT_WIDTH_NM } else { width };
+        tracks.push(Track { id: Uuid::from_u128(i as u128 + 1), layer, width_nm, start, end, locked: false });
     }
     let before = tracks.clone();
     let selected: Vec<_> = before[..path.len() - 1].iter().map(|track| track.id).collect();
@@ -1614,6 +1620,57 @@ fn gloss_keeps_separate_contacts_even_when_the_obstacle_is_split() {
             let fixed = [[at(0, y), at(length, y)], [at(320_000 - length, y), at(320_000, y)]];
             let (_, _, report) = gloss_walk(&path, reverse, &fixed, "strong");
             assert_eq!(report["length_after_nm"] == 320_000, clear, "{report}");
+        }
+    }
+}
+
+/// Count the patches on the two symmetric vertical tips below, independently of the
+/// planner. Each tip has one run: adjacent hits share a vertex cap. Their common lens
+/// contains its center and fits in a disc of radius sqrt(r² - dy²) around that center.
+/// These fixtures either cover the center or clear that entire disc.
+fn tip_patches(path: &[Track], tips: &[[Point; 2]; 2], center: Point, radius: f64) -> usize {
+    for &[a, b] in tips {
+        let mut hits = 0;
+        let mut joints = 0;
+        for (i, leg) in path.iter().enumerate() {
+            let reach = radius + leg.width_nm as f64 / 2.;
+            if segment_distance(a, b, leg.start, leg.end) <= reach {
+                hits += 1;
+                for p in [leg.start, leg.end] {
+                    if segment_distance(a, b, p, p) <= reach && path[..i].iter().any(|t| t.start == p || t.end == p) {
+                        joints += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(hits, joints + 1, "{path:?}");
+    }
+    let dy = (tips[0][0].y_nm - center.y_nm) as f64;
+    if dy > radius {
+        return 2;
+    }
+    let lens = (radius * radius - dy * dy).sqrt();
+    let gap = path.iter().map(|t| segment_distance(center, center, t.start, t.end) - t.width_nm as f64 / 2.).fold(f64::INFINITY, f64::min);
+    assert!(gap <= 0. || gap > lens, "ambiguous lens: {path:?}");
+    if gap <= 0. { 1 } else { 2 }
+}
+
+/// Both tips meet the same retained end. Away from the splice their lens is clear
+/// of the original route but would be covered by the straight cut. Separate tips
+/// and a lens already on the splice are legal controls.
+#[test]
+fn gloss_keeps_separate_patches_at_an_interior_splice() {
+    let p = |x: i64, y: i64| at(5 * MM + x, 50 * MM + y);
+    let path = [p(-50_000, 0), p(0, 0), p(MM, MM), p(2 * MM, 0)];
+    for (x, dy, clear) in [(360_000, 1_120_000, false), (360_000, 1_140_000, true), (0, 1_120_000, true)] {
+        let tips = [1_i64, -1].map(|sign| [p(x, sign * dy), p(x, sign * (dy + 20_000))]);
+        for reverse in [false, true] {
+            let (before, after, report) = gloss_walk_with_width(&path, reverse, &tips, 2_250_000, "weak");
+            let patches = |tracks: &[Track]| tip_patches(tracks, &tips, p(x, 0), 1_125_000.);
+            assert_eq!(patches(&before), if x == 0 { 1 } else { 2 });
+            assert_eq!(patches(&after), patches(&before), "{report}");
+            assert_eq!(non_joint_contacts(&after), non_joint_contacts(&before));
+            assert_eq!(report["length_after_nm"] == 2_050_000, clear, "reverse={reverse}: {report}");
         }
     }
 }
