@@ -52,6 +52,14 @@ readable names. A net with authored names uses the UTF-8 bytewise smallest name;
 inspection retains all aliases. This presentation choice does not resolve an
 electrical conflict or change which labels connect.
 
+When one net is selected, Properties shows its resolved display name; when
+nothing is selected, it shows the net highlighted in Net Inspector instead.
+Hover the name to see every electrical alias.
+
+[![Properties for a selected wire shows Net CAN_H, with CAN_H and CAN_P drawn on the schematic.](../book/images/net-name-properties.png)](../book/images/net-name-properties.png)
+
+[![Hovering the Net value shows Electrical names: CAN_H, CAN_P.](../book/images/net-name-aliases.png)](../book/images/net-name-aliases.png)
+
 ### Removing the last label
 
 A net is named only by its labels, hierarchical labels and power symbols; there

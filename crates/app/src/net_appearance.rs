@@ -14,6 +14,46 @@ use serde_json::{Value, json};
 
 mod bulk;
 
+/// Current readable net name and every electrical alias in a Properties row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NetIdentity {
+    name: String,
+    aliases: Vec<String>,
+}
+
+impl NetIdentity {
+    /// Resolve one project-wide net by its current graph index.
+    pub(super) fn at(project: &Project, index: usize) -> Self {
+        let graph = project.borrowed_electrical_connectivity();
+        Self { name: graph.net_name(index), aliases: graph.net_names(index).to_vec() }
+    }
+
+    /// Resolve the current net containing one schematic endpoint.
+    pub(super) fn for_endpoint(project: &Project, endpoint: WireEndpoint) -> Option<Self> {
+        let graph = project.borrowed_electrical_connectivity();
+        let index = graph.net_index_for_endpoint(endpoint)?;
+        Some(Self { name: graph.net_name(index), aliases: graph.net_names(index).to_vec() })
+    }
+
+    /// Preserve a probe's readable name when no current schematic endpoint resolves it.
+    pub(super) fn named(name: String) -> Self {
+        Self { name, aliases: Vec::new() }
+    }
+
+    /// Hover copy lists every authored name, including the visible primary when aliases exist.
+    fn hover_names(&self) -> String {
+        if self.aliases.is_empty() { self.name.clone() } else { self.aliases.join(", ") }
+    }
+}
+
+/// Show the resolved net name and expose all of its electrical names on hover.
+pub(super) fn identity_row(ui: &mut egui::Ui, identity: &NetIdentity) {
+    let names = identity.hover_names();
+    pcbcraft_chrome::properties::field(ui, "Net", |ui| {
+        ui.add(egui::Label::new(&identity.name).truncate()).on_hover_text(format!("Electrical names: {names}"));
+    });
+}
+
 /// A wire selection or several contact net labels can address logical nets in Properties.
 pub(super) fn has_net_selection(project: Option<&pcbcraft_engine::Project>, target: Option<DocumentTarget>, selection: &Selection) -> bool {
     if !selection.wires.is_empty() {
@@ -38,6 +78,7 @@ enum Fields {
 pub(super) struct Inspector {
     source: ViewInput,
     selection: Selection,
+    identity: Option<NetIdentity>,
     edit: Result<Option<Fields>, String>,
     handle: String,
 }
@@ -215,17 +256,26 @@ impl Inspector {
     /// Scope widget editing state to the captured net selection, and carry its revision with
     /// any requested edit. Switching nets must not reuse the previous field's focus or draft text.
     pub(super) fn show(&mut self, ui: &mut egui::Ui) -> Option<(&'static str, Value)> {
-        ui.push_id(&self.handle, |ui| match &mut self.edit {
-            Ok(Some(Fields::Single(edit))) => edit
-                .show(ui, &self.handle)
-                .map(|appearance| (SET_APPEARANCE, json!({"target":edit.target,"appearance":appearance,"expected_revision":self.source.revision}))),
-            Ok(Some(Fields::Bulk(edit))) => edit
-                .show(ui, &self.handle)
-                .map(|changes| (SET_PROPERTIES, json!({"targets":edit.targets,"changes":changes,"expected_revision":self.source.revision}))),
-            Ok(None) => None,
-            Err(error) => {
-                ui.label(shell::dim(error.as_str()));
-                None
+        let identity = &self.identity;
+        let handle = &self.handle;
+        let revision = self.source.revision;
+        let edit = &mut self.edit;
+        ui.push_id(handle, |ui| {
+            if let Some(identity) = identity {
+                identity_row(ui, identity);
+            }
+            match edit {
+                Ok(Some(Fields::Single(edit))) => edit
+                    .show(ui, handle)
+                    .map(|appearance| (SET_APPEARANCE, json!({"target":edit.target,"appearance":appearance,"expected_revision":revision}))),
+                Ok(Some(Fields::Bulk(edit))) => edit
+                    .show(ui, handle)
+                    .map(|changes| (SET_PROPERTIES, json!({"targets":edit.targets,"changes":changes,"expected_revision":revision}))),
+                Ok(None) => None,
+                Err(error) => {
+                    ui.label(shell::dim(error.as_str()));
+                    None
+                }
             }
         })
         .inner
@@ -244,6 +294,28 @@ impl PcbApp {
         if view.schematic.properties.wire_appearance.as_ref().is_some_and(|draft| draft.source == source && &draft.selection == selection) {
             return;
         }
+        let identity = (|| {
+            let project = self.session.project()?;
+            let Some(DocumentTarget::Sheet(sheet)) = view.target() else { return None };
+            let own = project.for_sheet(sheet)?;
+            let graph = project.borrowed_electrical_connectivity();
+            let indexes: std::collections::BTreeSet<_> = own
+                .wires()
+                .iter()
+                .filter(|wire| selection.wires.contains(&wire.id()))
+                .map(|wire| graph.net_index_for_endpoint(wire.endpoints()[0]))
+                .chain(
+                    own.net_labels()
+                        .iter()
+                        .filter(|label| label.style.contact() && selection.net_labels.contains(&label.object_id()))
+                        .map(|label| graph.net_index_for_endpoint(WireEndpoint::NetLabel(label.id))),
+                )
+                .collect();
+            match indexes.len() {
+                1 => indexes.into_iter().next().flatten().map(|index| NetIdentity::at(project, index)),
+                _ => None,
+            }
+        })();
         let edit = (|| {
             let project = self.session.project().ok_or("Project unavailable.")?;
             let Some(DocumentTarget::Sheet(sheet)) = view.target() else { return Ok(None) };
@@ -254,9 +326,10 @@ impl PcbApp {
                 .iter()
                 .filter(|label| label.style.contact() && selection.net_labels.contains(&label.object_id()))
                 .map(|label| WireEndpoint::NetLabel(label.id));
+            let endpoints: Vec<_> = wires.chain(labels).collect();
             let mut targets = Vec::new();
             let mut unsupported = false;
-            for target in project.net_class_targets_for_endpoints(sheet, wires.chain(labels)).map_err(|error| error.to_string())? {
+            for target in project.net_class_targets_for_endpoints(sheet, endpoints.iter().copied()).map_err(|error| error.to_string())? {
                 match target {
                     Some(target) if !targets.contains(&target) => targets.push(target),
                     Some(_) => {}
@@ -274,6 +347,9 @@ impl PcbApp {
             }
             let values = project.net_property_values(&targets).map_err(|error| error.to_string())?;
             if targets.len() == 1 {
+                if identity.is_none() {
+                    return Err("Selection includes wires without one supported current net.".to_owned());
+                }
                 return Ok(Some(Fields::Single(Edit::new(targets.remove(0), values[0].appearance, class_names(project, &values[0])))));
             }
             Ok(Some(Fields::Bulk(bulk::Edit::new(targets, &values, project.net_classes()))))
@@ -285,8 +361,8 @@ impl PcbApp {
                 targets.sort_unstable();
                 format!("net_properties:{}:bulk:[{}]", view.id().0, targets.join(","))
             }
-            _ => String::new(),
+            _ => identity.as_ref().map(|identity| format!("net_properties:{}:name:{}", view.id().0, json!(identity.name))).unwrap_or_default(),
         };
-        view.schematic.properties.wire_appearance = Some(Inspector { source, selection: selection.clone(), edit, handle });
+        view.schematic.properties.wire_appearance = Some(Inspector { source, selection: selection.clone(), identity, edit, handle });
     }
 }

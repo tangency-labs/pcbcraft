@@ -600,6 +600,11 @@ impl PcbApp {
         let id = self.views.active.schematic.selection.single_net_label()?;
         let label = project.net_labels().iter().find(|l| l.id == id)?.clone();
         let current = Edit::new(source, project.sheet_target(), label, self.preferences.units);
+        let net_identity = if current.label.style.contact() {
+            crate::net_appearance::NetIdentity::for_endpoint(project.as_ref(), WireEndpoint::NetLabel(id))
+        } else {
+            None
+        };
         let mut edit = self
             .views
             .active
@@ -649,6 +654,9 @@ impl PcbApp {
                 pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:more"));
                 more = response.clicked();
                 if current.label.style.contact() {
+                    if let Some(identity) = &net_identity {
+                        crate::net_appearance::identity_row(ui, identity);
+                    }
                     let response =
                         ui.add_enabled_ui(edit.read().as_ref() == Ok(&current.label), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…")).inner;
                     pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:net_rules"));
