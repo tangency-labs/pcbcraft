@@ -881,6 +881,45 @@ fn x_routes_between_pads_in_one_undoable_command() {
     assert_eq!(airwires(&h).len(), 1);
 }
 
+/// X over a pad starts the route on it without a click, once for a held key, and a click made there
+/// out of habit adds nothing. Over an empty spot it only arms the tool.
+#[test]
+fn x_over_a_pad_starts_the_route_there() {
+    let mut h = routable();
+    let line = airwires(&h)[0].clone();
+    let (from, to) = (line.from.position, line.to.position);
+    let revision = h.state().session.revision();
+    let hover = |h: &mut Harness<'_, PcbApp>, point: Point| {
+        let pos = at(h, point);
+        h.hover_at(pos);
+        h.run();
+    };
+    let fixed = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.fixed_route_points().map(<[Point]>::to_vec);
+    hover(&mut h, from);
+    h.key_down(Key::X);
+    h.run();
+    assert_eq!(fixed(&h), Some(vec![from]), "{:?}", h.state().message);
+    // A repeat of the held key over another pad leaves the route alone.
+    hover(&mut h, to);
+    h.key_down(Key::X);
+    h.run();
+    h.key_up(Key::X);
+    h.run();
+    assert_eq!(fixed(&h), Some(vec![from]));
+    click_route(&mut h, from);
+    assert_eq!(fixed(&h), Some(vec![from]), "a click on the start adds nothing");
+    for _ in 0..2 {
+        h.key_press(Key::Escape);
+        h.run();
+    }
+    assert_eq!((h.state().session.revision(), h.state().views.active.board.tracks.tool), (revision, false));
+
+    hover(&mut h, Point { x_nm: from.x_nm, y_nm: from.y_nm - 5_080_000 });
+    h.key_press(Key::X);
+    h.run();
+    assert!(h.state().views.active.board.tracks.tool && !h.state().views.active.board.tracks.routing(), "nothing to start on");
+}
+
 /// Author classes through the shared command path until #303 provides editor controls.
 fn classify_route(h: &mut Harness<'_, PcbApp>, name: &str, rules: Value) -> Uuid {
     let previous: BTreeSet<_> = h.state().session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect();

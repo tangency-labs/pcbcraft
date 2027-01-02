@@ -1232,7 +1232,8 @@ fn pair_menu(
 }
 
 /// Pair-tool input on the active copper layer. The first click on a pad of a saved pair starts
-/// a route; later clicks fix centerline vertices, and a click on a pad of the pair finishes on
+/// a route, and so does the tool's key (`keys.start`) with the pointer there. Away from any pad the
+/// key only leaves the tool armed, where a click explains what to click; later clicks fix centerline vertices, and a click on a pad of the pair finishes on
 /// it. Enter or End (`finish`), a double-click or the menu's Finish submits the fixed vertices,
 /// Backspace removes the last one with any via pair on it and `/` flips the posture, or
 /// switches where the tracks converge until the join is fixed. Clicking compatible open ends finishes the pair there. V, the menu's Switch layer, or
@@ -1424,7 +1425,9 @@ pub(super) fn interact(
     }
     // The tool owns this gesture, so a release beyond the click tolerance still places.
     let place = action.is_none() && (response.clicked() || response.drag_stopped_by(PointerButton::Primary));
-    if !place {
+    // The tool's key picks the start pads under the pointer.
+    let key_start = keys.start.filter(|_| action.is_none() && !place && state.pair.draft.is_none()).map(|aimed| rect.center() + aimed);
+    if !place && key_start.is_none() {
         return out;
     }
     let released = ui.input(|input| {
@@ -1433,16 +1436,19 @@ pub(super) fn interact(
             _ => None,
         })
     });
-    let Some(pointer) =
-        released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos()).filter(|point| pointer_over_canvas(response, *point))
-    else {
+    let clicked = || released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos()).filter(|point| pointer_over_canvas(response, *point));
+    let Some(pointer) = key_start.or_else(clicked) else {
         return out;
     };
     let snap_to_grid = !released.map_or_else(|| ui.input(|input| input.modifiers.ctrl), |(_, modifiers)| modifiers.ctrl);
     let Ok(layer_id) = Uuid::parse_str(layer) else { return out };
     let Some(draft) = &state.pair.draft else {
-        // Start on a pad of a saved pair, or explain why not.
-        let started = pad_at(pointer, camera, rect, view, layer_id)
+        // Start on a pad of a saved pair, or explain why not. The key away from any pad only arms the tool.
+        let hit = pad_at(pointer, camera, rect, view, layer_id);
+        if key_start.is_some() && hit.is_none() {
+            return out;
+        }
+        let started = hit
             .ok_or_else(|| "Click a pad of a saved differential pair to start routing it.".to_owned())
             .and_then(|hit| start_ends(view, layer_id, hit))
             .and_then(|(pair, start)| state.pair.adopt_defaults(view, &start, layer_id).map(|clearance_nm| (pair, start, clearance_nm)));

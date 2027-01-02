@@ -246,6 +246,8 @@ pub(crate) struct BundleTool {
     off_route: Option<String>,
     /// Where a drag that picks pads started.
     box_start: Option<Pos2>,
+    /// The pad the tool's key picked, until the next click, which keeps it.
+    key_pick: Option<Pad>,
     /// Last refusal from this tool, so an accepted click never clears a different status message.
     pub(crate) notice: Option<String>,
     /// A free click, and whether it finishes the route, held until the dry run for exactly that
@@ -310,6 +312,7 @@ impl BundleTool {
         self.target = None;
         self.off_route = None;
         self.box_start = None;
+        self.key_pick = None;
         self.pending = None;
         self.requested = None;
         self.shown = None;
@@ -1109,7 +1112,9 @@ fn pick(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &str, 
     pick_box(state, view, source, layer, vec![hit])
 }
 
-/// Input of the armed tool on the active copper layer; see the module's description. Enter, End, a
+/// Input of the armed tool on the active copper layer; see the module's description. The tool's key
+/// (`keys.start`) picks the first pad under the pointer, as a click does; with no pad there it changes
+/// nothing and the tool stays armed. Enter, End, a
 /// double-click or the menu's Finish submits the fixed vertices, and Backspace takes back the last
 /// vertex or pad. A changed revision or view, another active layer or disabled input drops the draft
 /// without editing. An open menu or chooser elsewhere (`popup_suspended`) only pauses input and keeps
@@ -1251,9 +1256,23 @@ pub(super) fn interact(
     }
     // The tool owns this gesture, so a release beyond the click tolerance still places.
     let place = action.is_none() && (response.clicked() || response.drag_stopped_by(PointerButton::Primary));
+    // The tool's key picks the first pad under the pointer; away from any pad it only arms the tool.
+    if let Some(aimed) = keys.start
+        && action.is_none()
+        && !place
+        && state.bundle.draft.is_none()
+        && let Some(hit) = Uuid::parse_str(layer).ok().and_then(|layer_id| pad_at(rect.center() + aimed, camera, rect, view, layer_id))
+    {
+        let pad = hit.pad.clone();
+        out.error = pick(state, view, source, layer, hit).err();
+        out.advanced = out.error.is_none();
+        state.bundle.key_pick = out.advanced.then_some(pad);
+        return out;
+    }
     if !place {
         return out;
     }
+    let key_pick = state.bundle.key_pick.take();
     let released = ui.input(|input| {
         input.events.iter().rev().find_map(|event| match event {
             egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers } => Some((*pos, *modifiers)),
@@ -1290,6 +1309,8 @@ pub(super) fn interact(
     match target {
         // A click on a start pad after the route left it adds nothing.
         Target::Pick(_) if left => {}
+        // Nor does one made out of habit on the pad the tool's key just picked.
+        Target::Pick(pad) if key_pick.as_ref() == Some(&pad) => out.advanced = true,
         Target::Pick(_) => {
             out.error = pad_at(pointer, camera, rect, view, layer_id).and_then(|hit| pick(state, view, source, layer, hit).err());
             out.advanced = out.error.is_none();

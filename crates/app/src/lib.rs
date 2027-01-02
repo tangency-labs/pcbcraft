@@ -4083,14 +4083,22 @@ impl PcbApp {
             if self.views.active.board.tracks.tune.tool && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::G)) {
                 self.views.active.board.tracks.tune.next_group();
             }
-            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_GROUP) {
-                self.start_route_group();
-            }
-            if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
-                self.start_route();
-            }
-            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_PAIR) {
-                self.start_route_pair();
+            // The key of a route tool also starts it on the copper under the pointer. A held key
+            // repeats neither, and does not hide another key pressed in the same frame.
+            let route_tools = [keymap::BOARD_ROUTE_GROUP, keymap::BOARD_ROUTE, keymap::BOARD_ROUTE_PAIR];
+            while let Some((tool, repeat, pointer)) = ctx.input_mut(|input| self.keymap.consume_any_with_pointer(input, &route_tools)) {
+                if repeat {
+                    continue;
+                }
+                match tool {
+                    0 => self.start_route_group(),
+                    1 => self.start_route(),
+                    _ => self.start_route_pair(),
+                }
+                // As a click does, so the board stays where the pointer aimed at it.
+                self.views.active.camera.cancel_zoom();
+                let canvas = self.views.active.camera.painted_rect();
+                self.views.active.board.tracks.start_at_pointer(ctx, canvas, pointer);
             }
             if !self.views.active.board.editing_footprint() {
                 let remove = self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS);
