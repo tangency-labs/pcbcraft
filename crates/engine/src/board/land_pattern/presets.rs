@@ -4,29 +4,38 @@
 //! revision, with the data sheet they come from. It holds no lands: density level and process
 //! tolerances stay part of each request, and [`calculate()`](super::calculate) computes the pattern.
 //!
-//! [`parse()`] reads the `pcbcraft-land-pattern-presets/1` format. The bundled file under
-//! `libraries/land-pattern-presets` is compiled in, so desktop, browser and headless MCP list the
-//! same presets. The records hold no app or UI types, so another provider can load the same format.
+//! [`parse()`] reads the `pcbcraft-land-pattern-presets/2` format and its chip-only version 1. The
+//! bundled files under `libraries/land-pattern-presets`, one per package family, are compiled in,
+//! so desktop, browser and headless MCP list the same presets. The records hold no app or UI types,
+//! so another provider can load the same format.
 
 use std::{collections::BTreeSet, sync::LazyLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{DensityLevel, LandPatternInput, Limits, MAX_OFFSET_NM, PackageFamily, calculate};
+use super::{DensityLevel, LandPatternInput, Limits, MAX_OFFSET_NM, PackageFamily, calculate, generate};
 use crate::board::assembly_profile::normalize_number;
 
-/// Format identifier of a preset file.
-pub const FORMAT: &str = "pcbcraft-land-pattern-presets/1";
+/// Current format identifier, which covers every version 1 preset too.
+pub const FORMAT: &str = "pcbcraft-land-pattern-presets/2";
+
+/// The first format, which describes chips only.
+const CHIP_FORMAT: &str = "pcbcraft-land-pattern-presets/1";
+
+/// The bundled preset files in listing order.
+const BUNDLED: [&str; 2] = [
+    include_str!("../../../../../libraries/land-pattern-presets/chip.json"),
+    include_str!("../../../../../libraries/land-pattern-presets/gull-wing.json"),
+];
 
 /// UTF-8 length limit of a preset's name, license and each source field.
 const MAX_TEXT_BYTES: usize = 256;
 
-static BUILT_IN: LazyLock<Result<Vec<Preset>, String>> =
-    LazyLock::new(|| parse(include_str!("../../../../../libraries/land-pattern-presets/chip.json")));
+static BUILT_IN: LazyLock<Result<Vec<Preset>, String>> = LazyLock::new(|| combine(&BUNDLED));
 
-/// Package dimension limits from one data sheet, in the calculator's terms. Format 1 describes
-/// chips only: a gull-wing preset is refused because it has no pitch, pin count or body width.
+/// Package dimension limits from one data sheet, in the calculator's terms. A gull-wing preset
+/// needs all four fields after `terminal_width`; a chip preset takes none of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDimensions {
@@ -34,12 +43,24 @@ pub struct PackageDimensions {
     /// Nominal body length of the chip's metric size code; it selects the IPC-7351 table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nominal_length_nm: Option<i64>,
-    /// Terminal-to-terminal length `L`.
+    /// Terminal-to-terminal length `L`, or the lead span of a gull-wing package.
     pub lead_span: Limits,
-    /// Terminal length `T` on the mounting face.
+    /// Terminal length `T` on the mounting face, or the length of a gull-wing lead's flat foot.
     pub terminal_length: Limits,
-    /// Terminal width `W`.
+    /// Terminal or lead width `W`.
     pub terminal_width: Limits,
+    /// Body width `A` across the lead rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_width: Option<Limits>,
+    /// Body length `D` along the lead rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_length: Option<Limits>,
+    /// Lead pitch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_nm: Option<i64>,
+    /// Total lead count, split evenly between the two rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_count: Option<u16>,
 }
 
 /// The data sheet table a preset's dimensions were read from.
@@ -49,9 +70,10 @@ pub struct DataSheet {
     pub manufacturer: String,
     pub document: String,
     pub edition: String,
-    /// Page number as printed in the document.
+    /// Page number as printed in the document, or counted from its first page where none is printed.
     pub page: u32,
-    /// Table and the row in it, such as a series or dimension code.
+    /// Table and the row in it, such as a series or dimension code, or the package drawing. It also
+    /// says which limits were calculated from the drawing's tolerances instead of read from it.
     pub table: String,
 }
 
@@ -107,9 +129,9 @@ impl Preset {
             lead_span: dimensions.lead_span,
             terminal_length: dimensions.terminal_length,
             terminal_width: dimensions.terminal_width,
-            body_width: None,
-            pitch_nm: None,
-            pin_count: None,
+            body_width: dimensions.body_width,
+            pitch_nm: dimensions.pitch_nm,
+            pin_count: dimensions.pin_count,
             fabrication_tolerance_nm,
             placement_tolerance_nm,
         }
@@ -121,7 +143,7 @@ impl Preset {
     }
 
     /// Refuse a malformed identity, an empty or oversized text, a zero revision or page, and
-    /// dimensions the calculator refuses at any density level.
+    /// dimensions the calculator refuses at any density level or a footprint can't be drawn from.
     fn validate(&self) -> Result<(), String> {
         let source = &self.source;
         if !valid_id(&self.id) {
@@ -143,19 +165,28 @@ impl Preset {
             }
         }
         for density in [DensityLevel::A, DensityLevel::B, DensityLevel::C] {
-            calculate(&self.input(density, 0, 0))?;
+            let input = self.input(density, 0, 0);
+            calculate(&input)?;
+            generate::body(&input, self.dimensions.body_length)?;
         }
         check_plausible(&self.dimensions)
     }
 }
 
-/// Refuse a nominal length from another size code, which the calculator accepts but which can
-/// select the wrong IPC-7351 table.
+/// Refuse dimensions the calculator accepts but that can't belong to one package: a chip's nominal
+/// length from another size code, which can select the wrong IPC-7351 table, or gull-wing leads
+/// that reach past the end of the body, as a wrong pitch, pin count or body length makes them.
 ///
 /// The nominal length may miss the measured `lead_span` limits by a tenth of itself, so a part
 /// slightly longer or shorter than its size code still passes. A terminal wider than the body is
 /// long is not a mistake: reverse-geometry chips such as 0306 (0816 metric) are built that way.
 fn check_plausible(dimensions: &PackageDimensions) -> Result<(), String> {
+    if let (Some(pitch), Some(pins), Some(body)) = (dimensions.pitch_nm, dimensions.pin_count, dimensions.body_length) {
+        let row = (i64::from(pins / 2) - 1) * pitch + dimensions.terminal_width.max_nm;
+        if row > body.max_nm {
+            return Err(format!("a row of {} leads is {row} nm long, past the {} nm maximum body_length", pins / 2, body.max_nm));
+        }
+    }
     let Some(nominal) = dimensions.nominal_length_nm else { return Ok(()) };
     let (span, slack) = (dimensions.lead_span, nominal / 10);
     if nominal + slack < span.min_nm || nominal - slack > span.max_nm {
@@ -167,14 +198,18 @@ fn check_plausible(dimensions: &PackageDimensions) -> Result<(), String> {
 /// Read a preset file, keeping its order.
 ///
 /// Errors name the preset and the first refused value: another format, unknown or missing fields,
-/// a repeated ID, or a preset whose identity, texts, source or dimensions are invalid.
+/// a repeated ID, a gull-wing preset in the chip-only format 1, or a preset whose identity, texts,
+/// source or dimensions are invalid.
 pub fn parse(text: &str) -> Result<Vec<Preset>, String> {
     let file: PresetFile = serde_json::from_str(text).map_err(|error| format!("invalid land pattern presets: {error}"))?;
-    if file.format != FORMAT {
+    if file.format != FORMAT && file.format != CHIP_FORMAT {
         return Err(format!("unsupported land pattern preset format {:?}; expected {FORMAT:?}", file.format));
     }
     let mut ids = BTreeSet::new();
     for preset in &file.presets {
+        if file.format == CHIP_FORMAT && preset.dimensions.family != PackageFamily::Chip {
+            return Err(format!("land pattern preset {:?}: {CHIP_FORMAT:?} describes chips only; use {FORMAT:?}", preset.id));
+        }
         preset.validate().map_err(|error| format!("land pattern preset {:?}: {error}", preset.id))?;
         if !ids.insert(preset.id.as_str()) {
             return Err(format!("land pattern preset {:?} is listed twice", preset.id));
@@ -183,7 +218,21 @@ pub fn parse(text: &str) -> Result<Vec<Preset>, String> {
     Ok(file.presets)
 }
 
-/// The presets compiled into this build, in listing order. An error means the bundled file is
+/// Read several preset files as one list in file order, refusing an ID that two of them share.
+fn combine(files: &[&str]) -> Result<Vec<Preset>, String> {
+    let mut presets: Vec<Preset> = Vec::new();
+    for text in files {
+        for preset in parse(text)? {
+            if presets.iter().any(|listed| listed.id == preset.id) {
+                return Err(format!("land pattern preset {:?} is listed in two files", preset.id));
+            }
+            presets.push(preset);
+        }
+    }
+    Ok(presets)
+}
+
+/// The presets compiled into this build, in listing order. An error means a bundled file is
 /// invalid, which the engine's tests rule out for a released build.
 pub fn built_in() -> Result<&'static [Preset], String> {
     BUILT_IN.as_deref().map_err(Clone::clone)
