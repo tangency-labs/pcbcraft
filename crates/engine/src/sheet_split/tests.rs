@@ -1036,3 +1036,32 @@ fn split_places_the_paper_around_the_moved_circuit() {
         assert_eq!(s.project().unwrap().sheet_target(), sheet);
     }
 }
+
+/// A long note that moves along is measured by its lettering, so it ends on the new paper too.
+#[test]
+fn split_paper_holds_a_long_note() {
+    for (align, rotation) in [("start", 0), ("end", 0), ("start", 90)] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        let part = resistor(&mut s, 0, 0);
+        let note = "Fit this resistor only when the cable is longer than two metres and its far end has no termination of its own";
+        apply(
+            &mut s,
+            crate::sheet_text::ADD,
+            json!({"text":note,"height_nm":2_540_000,"x_nm":0,"y_nm":10 * GRID_NM,"align":align,"rotation":rotation}),
+        );
+        let text = s.project().unwrap().texts()[0].object_id();
+        apply(&mut s, SPLIT, json!({"items":{"symbols":[part],"wires":[],"texts":[text]},"name":"Note"}));
+        let view = s.project().unwrap().for_sheet(sheet_named(&s, "Note")).unwrap();
+        let [low, high] = view.page().unwrap().corners();
+        let ink: Vec<Point> = view.texts()[0].graphics().iter().flat_map(|line| line.paths()).flatten().collect();
+        assert!(
+            ink.iter().any(|p| (p.x_nm - view.texts()[0].at.x_nm).abs().max((p.y_nm - view.texts()[0].at.y_nm).abs()) > 150_000_000),
+            "a long note"
+        );
+        assert!(
+            ink.iter().all(|p| (low.x_nm..=high.x_nm).contains(&p.x_nm) && (low.y_nm..=high.y_nm).contains(&p.y_nm)),
+            "{align} {rotation}: the lettering leaves {low:?} {high:?}"
+        );
+    }
+}

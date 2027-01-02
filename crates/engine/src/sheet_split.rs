@@ -714,7 +714,7 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
         Arc::make_mut(&mut next.sheet_mut().wires).push(wire);
     }
     next.sheet_index = inner;
-    let paper = crate::sheets::page::Page::around(next.drawing_bounds());
+    let paper = crate::sheets::page::Page::around(next.lettered_bounds());
     next.sheet_mut().page = Some(paper);
     next.sheet_index = parent;
     next.prune_junctions();
