@@ -42,10 +42,13 @@ fn tool<'a>(h: &'a Harness<'_, PcbApp>) -> Option<&'a Tool> {
     h.state().views.active.schematic.tool.as_ref()
 }
 
+/// Starts placing one kind of item.
+type Begin = fn(&mut Harness<'_, PcbApp>);
+
 /// Delete and Backspace drop each kind of new item and leave the project as it was.
 #[test]
 fn delete_drops_a_new_item_that_follows_the_pointer() {
-    let begin: [(&str, fn(&mut Harness<'_, PcbApp>)); 7] = [
+    let begin: [(&str, Begin); 7] = [
         ("hierarchical label", |h| name_label(h, Key::H)),
         ("net label", |h| name_label(h, Key::L)),
         ("sheet", |h| h.state_mut().begin_hierarchy(hierarchy::Kind::Sheet)),
