@@ -18,6 +18,12 @@ pub const MAX_QUERY_TOKENS: usize = 16;
 /// keeping broad searches bounded.
 pub const TOP_SEARCH_DETAIL_LIMIT: usize = 5;
 
+/// Fewest different words in a query before commands that match all of them but one are listed too.
+const MIN_PARTIAL_WORDS: usize = 3;
+
+/// Most commands listed after the full matches for matching all words of a query but one.
+const MAX_PARTIAL_HITS: usize = 10;
+
 /// Borrowed searchable fields of one command descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchableCommand<'a> {
@@ -107,6 +113,7 @@ const SYNONYM_GROUPS: &[&[&str]] = &[
     &["rotate", "orientation", "turn"],
     &["delete", "remove", "erase"],
     &["move", "translate", "drag", "slide"],
+    &["place", "add", "insert"],
     &["export", "generate", "output"],
     // Differential pairs
     &["diff", "diffpair", "differential"],
@@ -173,8 +180,11 @@ const PHRASE_SYNONYMS: &[(&str, &[&str])] = &[
 
 /// How a command matched a query, compared before relevance scores so a direct title or ID hit
 /// always ranks above a synonym- or phrase-only hit, which in turn ranks above a summary-only hit.
+/// A command that misses a word of the query comes last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum MatchClass {
+    /// One of several query words did not reach the command at all.
+    Partial,
     /// Some query term reached the command only through its summary.
     Summary,
     /// Every query term reached the title or ID, at least one only through a synonym, phrase
@@ -209,7 +219,9 @@ struct IndexedCommand {
 ///
 /// An empty or whitespace-only query returns every command in deterministic case-insensitive
 /// title-then-id order. Non-empty queries combine exact/prefix ID and title ranking, multi-token
-/// AND matching across ID/title/summary, and curated EDA synonyms. Commands that match equally
+/// AND matching across ID/title/summary, and curated EDA synonyms. For a query of
+/// [`MIN_PARTIAL_WORDS`] or more different words, up to [`MAX_PARTIAL_HITS`] commands that miss only
+/// one of them follow the full matches. Commands that match equally
 /// well follow [`usage_rank`], then title and ID. Inputs longer than
 /// [`MAX_QUERY_BYTES`] are bounded at a UTF-8 boundary and queries are capped at
 /// [`MAX_QUERY_TOKENS`] tokens.
@@ -240,7 +252,8 @@ pub fn search_commands(commands: &[SearchableCommand<'_>], query: &str) -> Vec<S
         .enumerate()
         .filter_map(|(index, cmd)| {
             let indexed = index_command(*cmd);
-            let (class, score) = score_command(&indexed, &query_lower, &query_norm, &tokens)?;
+            let (class, score) = score_command(&indexed, &query_lower, &query_norm, &tokens)
+                .or_else(|| Some((MatchClass::Partial, partial_score(&indexed, &tokens)?)))?;
             Some((class, score, indexed.title_lower, indexed.id_lower, index))
         })
         .collect();
@@ -256,7 +269,30 @@ pub fn search_commands(commands: &[SearchableCommand<'_>], query: &str) -> Vec<S
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.cmp(&b.4))
     });
+    let full = scored.iter().take_while(|hit| hit.0 != MatchClass::Partial).count();
+    scored.truncate(full + MAX_PARTIAL_HITS);
     scored.into_iter().map(|(_, score, _, _, index)| SearchHit { index, score }).collect()
+}
+
+/// Score a command that matches every different word of the query except one. `None` when it misses
+/// more, when the query has fewer than [`MIN_PARTIAL_WORDS`] different words, or when it names a
+/// command ID, which must match.
+fn partial_score(cmd: &IndexedCommand, tokens: &[QueryToken]) -> Option<u32> {
+    let mut stems = Vec::new();
+    let (mut total, mut missed) = (0u32, 0);
+    for token in tokens {
+        let QueryToken::Word(word) = token else { return None };
+        let stem = stem_token(word);
+        if stems.contains(&stem) {
+            continue;
+        }
+        stems.push(stem);
+        match score_word_token(cmd, word) {
+            Some((score, _)) => total = total.saturating_add(score),
+            None => missed += 1,
+        }
+    }
+    (stems.len() >= MIN_PARTIAL_WORDS && missed == 1).then_some(total)
 }
 
 /// Convenience wrapper around [`search_commands`] for JSON command descriptors such as MCP
@@ -814,6 +850,41 @@ mod tests {
         // Ripup -> unroute
         let ripup = catalog_ids("ripup");
         assert_eq!(ripup.first().copied(), Some("pcb.unroute_connection"), "ripup top hits: {:?}", &ripup[..5.min(ripup.len())]);
+    }
+
+    #[test]
+    fn add_finds_the_commands_that_place() {
+        for query in ["add part", "add component", "place part", "insert part"] {
+            let ids = catalog_ids(query);
+            assert_eq!(ids.first().copied(), Some("schematic.place_part"), "{query}: {:?}", &ids[..5.min(ids.len())]);
+        }
+        let ids = catalog_ids("add symbol");
+        assert!(ids.iter().take(3).any(|&id| id == "schematic.place_symbol"), "{:?}", &ids[..5.min(ids.len())]);
+        // The word itself still comes before its synonyms.
+        assert_eq!(catalog_ids("add via").first().copied(), Some("pcb.add_via"));
+    }
+
+    #[test]
+    fn a_word_that_matches_nothing_does_not_hide_a_command() {
+        let sample = [
+            SearchableCommand { id: "a.place_part", title: "Place Part", summary: "Put a component on the sheet." },
+            SearchableCommand { id: "b.assign", title: "Assign Part", summary: "Place the assigned component." },
+            SearchableCommand { id: "c.part", title: "Part", summary: "" },
+        ];
+        let found = |query: &str| search_commands(&sample, query).into_iter().map(|hit| sample[hit.index].id).collect::<Vec<_>>();
+        // Every word matches the second command only; the first misses "assign", the third two words.
+        assert_eq!(found("place part assign part component"), ["b.assign", "a.place_part"]);
+        // Two different words must both match, also when one is repeated, and so must a command ID.
+        assert!(found("place nonsense").is_empty());
+        assert!(found("place nonsense places").is_empty());
+        assert!(found("a.place_part place nonsense").is_empty());
+
+        let ids: Vec<String> = (0..30).map(|n| format!("x.place_part_{n}")).collect();
+        let many: Vec<_> = ids.iter().map(|id| SearchableCommand { id, title: "Place Part", summary: "" }).collect();
+        assert_eq!(search_commands(&many, "place part nonsense").len(), MAX_PARTIAL_HITS);
+
+        let ids = catalog_ids("place part assign part component");
+        assert!(ids.contains(&"schematic.place_part"), "{ids:?}");
     }
 
     #[test]

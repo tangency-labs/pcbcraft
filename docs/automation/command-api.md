@@ -46,7 +46,9 @@ descriptors, their contracts, `catalog_revision` and `command_api_version` do
 not change with them. With `filter`, every compact match carries its ID,
 opening summary sentence and window scope. Passing a `filter` that is non-empty after trimming runs the
 shared ranked keyword and EDA-synonym search across command IDs, titles and
-summaries and returns the matches in ranked order in both modes. With `detail`
+summaries and returns the matches in ranked order in both modes. Every word must
+match; for a search of three or more different words, up to ten commands that miss
+only one of them follow the full matches. With `detail`
 true or omitted, a filtered search returns full summaries and parameter schemas
 for at most the top 5 matches and compact descriptors without a parameter
 schema for any further matches, so a caller can invoke one of the top 5 in one
