@@ -1369,6 +1369,31 @@ impl PcbApp {
         self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: None });
     }
 
+    /// Delete or Backspace drops a new schematic item that still follows the pointer, as Escape
+    /// does. While a wire, bus, line or rectangle is being drawn Delete drops what is drawn and
+    /// keeps the tool; Backspace stays with the tool, which removes the last point. The project
+    /// and Undo are untouched. Returns whether the key was used.
+    fn drop_unplaced(&mut self, ctx: &egui::Context) -> bool {
+        let schematic = &mut self.views.active.schematic;
+        let Some(tool) = &schematic.tool else { return false };
+        if tool.places_new_item() {
+            if !self.keymap.consume_schematic_delete(ctx) {
+                return false;
+            }
+            schematic.tool = None;
+        } else {
+            let Some(emptied) = tool.without_drawing() else { return false };
+            let bound = keymap::active_in(keymap::Scope::Schematic);
+            if !ctx.input_mut(|input| self.keymap.consume_unbound_key(input, Key::Delete, &bound)) {
+                return false;
+            }
+            schematic.wire_draft = schematic_canvas::Draft::default();
+            schematic.tool = Some(emptied);
+        }
+        self.message = None;
+        true
+    }
+
     /// Apply the Draw wire shortcut (W) to the active schematic view. With the Wire tool already
     /// active, W keeps the route in progress and flags [`schematic_canvas::KeyClick::Wire`], so the
     /// canvas handles it as a primary click at the pointer: it starts a wire, places a corner or ends
@@ -4264,6 +4289,9 @@ impl PcbApp {
             }
             if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_SHEET) {
                 self.begin_hierarchy(hierarchy::Kind::Sheet);
+            }
+            if self.drop_unplaced(ctx) {
+                return;
             }
             self.consume_inspection_edit_keys(ctx);
             if self.bus_keys(ctx) {
