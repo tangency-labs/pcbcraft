@@ -391,17 +391,17 @@ impl Project {
         bounds
     }
 
-    /// [`Self::drawing_bounds`] with the drawn lettering of every text note, which a long line can
-    /// carry far past its anchor. Paper placed around a drawing uses these bounds, except in KiCad
+    /// [`Self::drawing_bounds`] with all lettering: the exact strokes of notes, which a long line can
+    /// carry far past its anchor, and the estimated extent of symbol fields, label names and sheet
+    /// titles where they are drawn. Paper placed around a drawing uses these bounds, except in KiCad
     /// import, whose placement stays as recorded.
     pub(crate) fn lettered_bounds(&self) -> Option<[Point; 2]> {
         let mut bounds = self.drawing_bounds();
-        for text in self.texts() {
-            for p in text.resolved(self).graphics().iter().flat_map(|line| line.paths()).flatten() {
-                let [min, max] = bounds.get_or_insert([p, p]);
-                *min = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
-                *max = Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) };
-            }
+        let notes = self.texts().iter().flat_map(|text| text.resolved(self).graphics()).flat_map(|line| line.paths()).flatten();
+        for p in notes.chain(crate::schematic::place_fields::drawn_extent(self).into_iter().flatten()) {
+            let [min, max] = bounds.get_or_insert([p, p]);
+            *min = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
+            *max = Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) };
         }
         bounds
     }

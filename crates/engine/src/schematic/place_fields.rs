@@ -410,6 +410,13 @@ impl<'a> Scene<'a> {
     }
 }
 
+/// The `[min, max]` of everything drawn on the addressed sheet, with fields, labels, titles and
+/// notes at their estimated width (see [`text_width`]). `None` for an empty sheet.
+pub(crate) fn drawn_extent(sheet: &Project) -> Option<[Point; 2]> {
+    let all = bound(Scene::new(sheet).obstacles.iter().flat_map(|obstacle| [obstacle.extent.min, obstacle.extent.max]))?;
+    Some([all.min, all.max])
+}
+
 /// The box a hierarchical label's marker and name occupy: one and a half grid steps of marker,
 /// then `name`, its name as shown on the sheet, along its orientation.
 fn hierarchical_box(label: &crate::hierarchy::Label, name: &str) -> Extent {

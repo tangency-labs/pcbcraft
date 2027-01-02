@@ -1065,3 +1065,27 @@ fn split_paper_holds_a_long_note() {
         );
     }
 }
+
+/// A reference placed far from its part and a long net name move along on the new paper too.
+#[test]
+fn split_paper_holds_far_fields_and_long_names() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let at = Point { x_nm: 80 * GRID_NM, y_nm: 0 };
+    let part = resistor(&mut s, at.x_nm, at.y_nm);
+    let far = Point { x_nm: -200_000_000, y_nm: 0 };
+    let layout = crate::schematic::fields::Layout { offset: Some(far), ..Default::default() };
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":part,"reference":"R1","value":"R","field_layout":{"reference":layout}}));
+    let name = "A_NET_NAME_THAT_RUNS_FAR_TO_THE_RIGHT_OF_ITS_ANCHOR_ON_THE_WIRE".repeat(2);
+    apply(&mut s, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":20 * GRID_NM,"rotation":0}));
+    let label = s.project().unwrap().net_labels()[0].object_id();
+    apply(&mut s, SPLIT, json!({"items":{"symbols":[part],"wires":[],"net_labels":[label]},"name":"Far"}));
+    let view = s.project().unwrap().for_sheet(sheet_named(&s, "Far")).unwrap();
+    let [low, high] = view.page().unwrap().corners();
+    let reference = Point { x_nm: at.x_nm + far.x_nm, y_nm: at.y_nm };
+    let end = Point { x_nm: at.x_nm + crate::schematic::place_fields::text_width(&name, GRID_NM), y_nm: 20 * GRID_NM };
+    assert_eq!(view.symbols()[0].position, at);
+    for p in [reference, end] {
+        assert!((low.x_nm..=high.x_nm).contains(&p.x_nm) && (low.y_nm..=high.y_nm).contains(&p.y_nm), "{p:?} is not on {low:?} {high:?}");
+    }
+}
