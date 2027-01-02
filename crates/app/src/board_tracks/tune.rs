@@ -142,9 +142,8 @@ pub(crate) struct TuneTool {
     /// The tracks selected when the tool was armed, the target if they are one straight track or
     /// both tracks of a pair.
     selected: Vec<Uuid>,
-    /// The tool's key asks to pick the track under the pointer.
-    pub(super) pick: bool,
-    /// Where that key was pressed, from the middle of the canvas, which can have moved since.
+    /// Where the tool's key was pressed, to pick the track there: from the middle of the canvas, which
+    /// can have moved since. `None` when that was outside the canvas.
     pub(super) aimed: Option<Vec2>,
     /// The track under the pointer while there is no target, and what a click on it would pick.
     hover: Option<(ViewInput, Uuid, Result<Target, String>)>,
@@ -208,7 +207,6 @@ impl TuneTool {
     fn drop_target(&mut self) {
         self.target = None;
         self.selected.clear();
-        self.pick = false;
         self.aimed = None;
         self.hover = None;
         self.off = None;
@@ -1080,7 +1078,6 @@ pub(super) fn prepare_preview(
     // The place of the release counts, also when the pointer moved on in the same frame.
     let clicked = state.tune.click.take();
     let mut click = clicked.is_some();
-    let pick = std::mem::take(&mut state.tune.pick);
     let aimed = state.tune.aimed.take().map(|aimed| rect.center() + aimed);
     if state.preparation.committing() || state.tune.pending.is_some() {
         return;
@@ -1089,7 +1086,7 @@ pub(super) fn prepare_preview(
     let pointer = clicked.or_else(|| menu_anchor(response)).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
     let tune = &mut state.tune;
     if tune.target.is_none() {
-        find_target((aimed.or(pointer), pick || click), (camera, rect), view, tune, (layer, source), connectivity);
+        find_target((aimed.or(pointer), aimed.is_some() || click), (camera, rect), view, tune, (layer, source), connectivity);
         click = false;
     }
     if tune.target.is_none() {
