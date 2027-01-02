@@ -303,23 +303,31 @@ per track under `runs`.
 meander from the canvas. It runs the same two commands, so the result is what an MCP client
 gets, in one undo step.
 
-1. Start the tool. Straight, unlocked tracks on the active layer highlight under the pointer.
+1. Start the tool with **7** or from the menu, and give it a track:
+   - The straight track selected before the tool starts is the target; so are the two selected
+     side-by-side tracks of a pair.
+   - Otherwise, with **7** over a straight track, that track is.
+   - Otherwise the tool waits. The straight track on the active layer under the pointer is
+     outlined and named, and a click picks it. Nothing is previewed before that, so tracks crossed
+     on the way don't matter. A locked track is refused with the reason.
+
    On a saved [differential pair](route-planning.md#differential-pairs), the track of the other
    net that runs beside it along at least a quarter of its length and that
    `pcb.tune_pair_length` accepts as a coupled run with it (same layer and width, parallel, apart
    by a gap of at least 1 nm and no more than the widest coupled gap, measured from the positive
-   track's line as described below), highlights too, and both are tuned together. A short stub
-   of the other net beside one end, or a track touching the hovered one, does not count. Without such a track the hovered track
-   is tuned by itself, as for skew matching within the pair. A track stays the target while the pointer moves away from it,
-   until the pointer is over another track or another layer becomes active.
+   track's line as described below), is picked too, and both are tuned together. A short stub
+   of the other net beside one end, or a track touching the picked one, does not count. Without such a track the picked track
+   is tuned by itself, as for skew matching within the pair. The target stays, whatever the
+   pointer passes over, until the meander is placed, **Esc** lets it go or another layer becomes
+   active.
 2. Move along the track and to one side of it. The meander is previewed on that side. Its
    height is the pointer's distance from the track (for a pair, from its centerline), in steps
    of 10 µm, up to what the target needs.
    The preview takes the place of the straight track it replaces.
 3. Click to add it, as one undo step. The meander placed is the one for the pointer's position
    at the click, once its check has passed; while that check runs, a meander previewed for an
-   earlier position is not shown. The tool stays active for the next track. **Esc** leaves
-   it.
+   earlier position is not shown. The tool then waits for the next track. **Esc** lets the target go, and without a target
+   leaves the tool.
 
 A label at the pointer shows the net or pair, its length before and after, and what remains to
 the target, for example `RXD2 41.20 → 46.20 mm` and `group RX 0.00 mm left` (or `over`, past

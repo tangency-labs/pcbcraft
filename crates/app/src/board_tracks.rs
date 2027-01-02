@@ -1246,14 +1246,17 @@ impl State {
         self.corner_radius_editing = false;
         self.selected.clear();
     }
-    /// Ask the route, pair or track group tool that its key just armed to make its first pick at the
+    /// Ask the route, pair, track group or tune tool that its key just armed to make its first pick at
     /// `pointer`, where the key was pressed, as a click there would. Over a spot without copper to
     /// start on, the tool only stays armed. Does nothing when no such tool is armed or a route is
-    /// already in progress, or when `pointer` is not over `canvas`, where the board was last painted.
+    /// already in progress, or when `pointer` is not over `canvas`, where the board was last painted;
+    /// the tune tool then still takes the selected track.
     pub(super) fn start_at_pointer(&mut self, ctx: &egui::Context, canvas: Option<Rect>, pointer: Option<Pos2>) {
+        let pointer = pointer.filter(|pos| ctx.layer_id_at(*pos) == Some(egui::LayerId::background()));
+        let aimed = canvas.zip(pointer).filter(|(canvas, pos)| canvas.contains(*pos)).map(|(canvas, pos)| pos - canvas.center());
         let armed = (self.tool && self.draft.is_none()) || self.pair.tool || self.bundle.tool;
-        let pointer = pointer.filter(|pos| armed && ctx.layer_id_at(*pos) == Some(egui::LayerId::background()));
-        self.start_requested = canvas.zip(pointer).filter(|(canvas, pos)| canvas.contains(*pos)).map(|(canvas, pos)| pos - canvas.center());
+        self.start_requested = aimed.filter(|_| armed);
+        self.tune.aimed = aimed.filter(|_| self.tune.tool);
     }
     /// Arm Place › Via with no authored changes; each click captures the current revision.
     pub(super) fn start_via(&mut self) {
@@ -1274,10 +1277,11 @@ impl State {
         self.bundle.start();
         self.selected.clear();
     }
-    /// Arm Route › Tune length with no target, its pointer label in `unit`.
+    /// Arm Route › Tune length on the selected tracks, if any, its pointer label in `unit`.
     pub(super) fn start_tune(&mut self, unit: units::Unit) {
         self.cancel();
-        self.tune.start(unit);
+        let selected = self.selected.iter().copied().collect();
+        self.tune.start(unit, selected);
         self.selected.clear();
     }
     /// Whether the single-track, circular, pair, group or tune tool is armed, so its canvas menu owns the right click.
