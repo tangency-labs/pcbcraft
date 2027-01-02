@@ -551,3 +551,70 @@ fn merge_tracks_defers_track_id_validation_and_candidate_preparation_off_editor_
     assert_eq!(report.unwrap()["merge_tracks"]["changed"], json!(true));
     assert_eq!(tests::view(&s).tracks().len(), 1);
 }
+
+/// The segments [0, 10], [1, 2] and [3, 4] mm on one line, the second on another board-local net
+/// than the other two. `order` ranks their UUIDs. Returns the three IDs in the order above.
+fn nested_local_net_spans(order: [usize; 3]) -> (Session, [Uuid; 3]) {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    for row in 0..3 {
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, (40 + row) * MM), at(MM, (40 + row) * MM)]);
+    }
+    let sorted = all_tracks(&s);
+    let ids = order.map(|rank| sorted[rank]);
+    let mut project = s.project().unwrap().clone();
+    let native = std::sync::Arc::make_mut(&mut project.board);
+    for (id, (from, to)) in ids.into_iter().zip([(0, 10), (1, 2), (3, 4)]) {
+        let track = native.tracks.iter_mut().find(|track| track.id == id).unwrap();
+        (track.start, track.end) = (at(from * MM, 40 * MM), at(to * MM, 40 * MM));
+    }
+    let rows = vec![
+        Row::Net { id: 1, name: "FIRST".into() },
+        Row::Copper { object: ids[0], net: 1 },
+        Row::Copper { object: ids[2], net: 1 },
+        Row::Net { id: 2, name: "SECOND".into() },
+        Row::Copper { object: ids[1], net: 2 },
+    ];
+    native.local_nets = std::sync::Arc::new(LocalNets::from_rows(rows, native).unwrap());
+    s.open_snapshot(std::sync::Arc::new(project));
+    (s, ids)
+}
+
+/// A span kept apart by its own board-local net does not hide an earlier span that covers a later
+/// one on the same net. The outer span takes the later one and leaves the middle one alone.
+#[test]
+fn covered_span_merges_past_a_span_on_another_local_net() {
+    let (mut s, [outer, other, inner]) = nested_local_net_spans([0, 1, 2]);
+    let net = |s: &Session, id: Uuid| s.project().unwrap().board.local_nets.copper(id);
+    let nets = [outer, other].map(|id| net(&s, id));
+    assert!(nets[0].is_some() && nets[1].is_some() && nets[0] != nets[1]);
+    let tracks = tests::view(&s).tracks().to_vec();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    let report = merge(&mut s, &[outer, other, inner], false);
+    assert_eq!(report["removed"], json!([inner]), "{report}");
+    let kept: Vec<_> = tracks.into_iter().filter(|track| track.id != inner).collect();
+    assert_eq!(tests::view(&s).tracks(), kept);
+    assert_eq!([outer, other].map(|id| net(&s, id)), nets);
+
+    let revision = s.revision();
+    assert_eq!(merge(&mut s, &[outer, other], false)["changed"], false);
+    assert_eq!(s.revision(), revision);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// When the covered span has the lower UUID, it would survive with the outer span's length across
+/// the track of another net. Like any reshaped track that joins two nets, this is refused.
+#[test]
+fn covered_span_that_would_survive_across_another_net_is_refused() {
+    let (mut s, [outer, other, inner]) = nested_local_net_spans([2, 1, 0]);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let params = json!({"board":board(&s),"tracks":[outer, other, inner],"expected_revision":revision});
+    let error = s.execute(MERGE_TRACKS, &params).unwrap_err();
+    assert!(matches!(error, CommandError::JoinsNets { .. }), "{error}");
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}

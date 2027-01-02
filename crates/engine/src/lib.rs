@@ -98,9 +98,9 @@ pub use board::stitch::{FENCE_ROUTE, REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, 
 pub use board::test_point_report::{EXPORT_TEST_POINT_PLOT, EXPORT_TEST_POINTS};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, PROPOSE_PARALLEL_RUN_FIX,
-    REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_PROPERTY, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN,
-    STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION, UNROUTE_PART, WIDEN_NECKS,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, GLOSS_TRACKS, MERGE_TRACKS, MOVE_TRACKS, PROPOSE_PARALLEL_RUN_FIX,
+    REPLACE_TRACK_PATH, RESHAPE_TRACKS, RETRACE_TRACKS, ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_PROPERTY, SET_TRACK_WIDTH, SET_VIA_SIZE,
+    SET_VIA_SPAN, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION, UNROUTE_PART, WIDEN_NECKS,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -532,6 +532,8 @@ enum ParamKind {
     BoardDrawingText,
     BoardDrawingCode,
     DrawingId,
+    GlossScope,
+    GlossStrength,
     /// Corner treatment style for closed outline editing (`chamfer`, `round` or its alias `fillet`).
     OutlineCornerStyle,
     /// Positive corner distance/size in integer nanometres.
@@ -558,6 +560,11 @@ enum ParamKind {
     TrackSegmentWidths,
     TrackId,
     TrackIds,
+    RetraceIds,
+    RetraceTargets,
+    RetraceReview,
+    RetraceWiden,
+    RetraceScope,
     /// The property `pcb.set_property` changes.
     BoardProperty,
     /// The value `pcb.set_property` sets: nanometers or a boolean.
@@ -1376,6 +1383,17 @@ impl ParamKind {
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
+            Self::RetraceIds => {
+                let mut schema = Self::TrackIds.schema();
+                schema["maxItems"] = json!(board::track::retrace::MAX_SELECTION);
+                schema
+            }
+            Self::RetraceTargets => {
+                json!({"type":"array","minItems":1,"maxItems":board::track::retrace::MAX_SELECTION,"items":Self::ClassTarget.schema()})
+            }
+            Self::RetraceReview => board::track::retrace::review_schema(),
+            Self::RetraceWiden => board::track::retrace::widen_schema(),
+            Self::RetraceScope => json!({"type":"string","enum":["segment","whole_track"]}),
             Self::BoardProperty => json!({"type":"string","enum":board::track::property::NAMES}),
             Self::BoardPropertyValue => board::track::property::value_schema(),
             Self::PropertyCap => json!({"type":"integer","minimum":0,"maximum":board::track::MAX_TRACKS}),
@@ -1385,6 +1403,8 @@ impl ParamKind {
             Self::RouteMode => json!({"type":"string","enum":["walkaround","shove","shove_vias","highlight"]}),
             Self::RouteFixed => board::route::fixed_schema(),
             Self::RouteBudget => board::route::budget_schema(),
+            Self::GlossScope => json!({"type":"string","enum":board::track::gloss::SCOPE_NAMES}),
+            Self::GlossStrength => json!({"type":"string","enum":board::track::gloss::Strength::NAMES}),
             Self::PlacementReportLimit => board::placement_report::limit_schema(),
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
@@ -2045,6 +2065,8 @@ impl ParamKind {
             }
             Self::RoutePosture if value.as_str().is_some_and(|name| board::route::Posture::NAMES.contains(&name)) => Ok(()),
             Self::RouteBudget if value.as_u64().is_some_and(|n| (1..=board::route::MAX_BUDGET as u64).contains(&n)) => Ok(()),
+            Self::GlossScope if value.as_str().is_some_and(|name| board::track::gloss::SCOPE_NAMES.contains(&name)) => Ok(()),
+            Self::GlossStrength if value.as_str().is_some_and(|name| board::track::gloss::Strength::NAMES.contains(&name)) => Ok(()),
             Self::TrackPath
                 if value
                     .as_array()
@@ -2079,6 +2101,11 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::RetraceIds if board::track::retrace::valid_track_ids(value) => Ok(()),
+            Self::RetraceTargets if value.as_array().is_some_and(|items| (1..=board::track::retrace::MAX_SELECTION).contains(&items.len()) && items.iter().all(|item| nets::ClassTarget::parse(item).is_ok())) => Ok(()),
+            Self::RetraceReview if value.as_object().is_some_and(|items| items.len() <= board::track::retrace::MAX_SELECTION) => Ok(()),
+            Self::RetraceWiden if board::track::retrace::valid_widen(value) => Ok(()),
+            Self::RetraceScope if matches!(value.as_str(), Some("segment" | "whole_track")) => Ok(()),
             Self::BoardProperty if value.as_str().is_some_and(|name| board::track::property::NAMES.contains(&name)) => Ok(()),
             Self::BoardPropertyValue if board::track::property::valid_value(value) => Ok(()),
             Self::PropertyCap if value.as_u64().is_some_and(|n| n <= board::track::MAX_TRACKS as u64) => Ok(()),
@@ -2701,6 +2728,13 @@ impl ParamKind {
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
+            Self::GlossScope => Err("must be selected"),
+            Self::GlossStrength => Err("must be off, weak, or strong"),
+            Self::RetraceIds => Err("must contain 1 to 512 unique non-nil track UUIDs"),
+            Self::RetraceTargets => Err("must contain 1 to 512 scoped nets"),
+            Self::RetraceReview => Err("must be a map of at most 512 reviewed track changes"),
+            Self::RetraceWiden => Err("must contain per-layer lists of unique supported widths"),
+            Self::RetraceScope => Err("must be segment or whole_track"),
             Self::HierarchyId
                 if value.as_str().is_some_and(|s| {
                     schematic::wiring::parse_id(s, "label-").is_some() || schematic::wiring::parse_id(s, "sheet-symbol-").is_some()
@@ -3191,6 +3225,16 @@ impl Command {
             schema["not"] = review_comments::add_place_exclusion();
             schema["if"] = review_comments::add_needs_at();
             schema["then"] = json!({"required": ["at"]});
+        }
+        if self.id == RETRACE_TRACKS {
+            schema["oneOf"] = json!([{"required":["tracks"]},{"required":["target"]},{"required":["targets"]},{"required":["all_routes"]}]);
+            // The selector is a flag that can only be set, never turned off.
+            schema["properties"]["all_routes"]["const"] = json!(true);
+            // A preview takes no reviewed changes; an apply needs them.
+            schema["anyOf"] = json!([
+                {"required":["dry_run"],"properties":{"dry_run":{"const":true}},"not":{"required":["reviewed"]}},
+                {"required":["reviewed"],"properties":{"dry_run":{"const":false}}}
+            ]);
         }
         if self.id == STRAIGHTEN_TRACKS {
             schema["oneOf"] = json!([{"required": ["tracks"]}, {"required": ["target"]}]);
@@ -6937,6 +6981,58 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             EXPECTED_REVISION,
             Param { name: "tracks", required: true, summary: "Unique track segment UUIDs from board inspection", kind: ParamKind::TrackIds },
             Param { name: "dry_run", required: false, summary: "Report the full diff without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: GLOSS_TRACKS,
+        title: "Gloss Tracks",
+        summary: "Pull-tight gloss addressed tracks in one undo step. Keeps homotopy class, 45° postures and clearance; locked, differential-pair, length-matched segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "tracks", required: true, summary: "Unique track segment UUIDs from board inspection", kind: ParamKind::TrackIds },
+            Param { name: "scope", required: false, summary: "Gloss scope: selected tracks only (default: selected)", kind: ParamKind::GlossScope },
+            Param {
+                name: "strength",
+                required: false,
+                summary: "Gloss strength: off (merge only), weak, or strong (default: strong)",
+                kind: ParamKind::GlossStrength,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the full diff without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: RETRACE_TRACKS,
+        title: "Retrace Tracks",
+        summary: "Reapply width rules to selected tracks in one undo step. Preview with dry_run, then submit reviewed changes. Widen only by default; match_preferred permits narrowing and largest_fit permits partial fits.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "tracks", required: false, summary: "Selected track UUIDs", kind: ParamKind::RetraceIds },
+            Param { name: "target", required: false, summary: "One scoped net", kind: ParamKind::ClassTarget },
+            Param { name: "targets", required: false, summary: "Selected scoped nets", kind: ParamKind::RetraceTargets },
+            Param { name: "all_routes", required: false, summary: "Select all straight tracks on the board", kind: ParamKind::Flag },
+            Param { name: "match_preferred", required: false, summary: "Allow narrowing to match preferred width", kind: ParamKind::Flag },
+            Param { name: "largest_fit", required: false, summary: "Allow partial fit up to preferred width", kind: ParamKind::Flag },
+            Param {
+                name: "reviewed",
+                required: false,
+                summary: "Subset of preview changes keyed by track UUID for apply",
+                kind: ParamKind::RetraceReview,
+            },
+            Param {
+                name: "widen",
+                required: false,
+                summary: "Optional steps_nm mapping copper layer UUIDs to widths in nm",
+                kind: ParamKind::RetraceWiden,
+            },
+            Param {
+                name: "widen_scope",
+                required: false,
+                summary: "Segment (default) or selected unbranched whole_track",
+                kind: ParamKind::RetraceScope,
+            },
+            Param { name: "dry_run", required: false, summary: "Report without changing revision or history", kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -11203,6 +11299,8 @@ impl Session {
             | board::radius_route::ROUTE_RADIUS
             | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
+            | GLOSS_TRACKS
+            | RETRACE_TRACKS
             | SET_TRACK_WIDTH
             | SET_PROPERTY
             | SET_VIA_NET
@@ -11453,7 +11551,7 @@ impl Session {
     /// `net_changes` report (see [`schematic::net_changes`]); their dry runs answer the
     /// revision, `dry_run: true` and that report alone. Wire drawing adds `wire_changes` (see
     /// [`wire::WireChanges`]), and creating board commands add the IDs they created. Circular
-    /// record replacement and track merging return their full authored diff. `pcb.transform_arc_tracks`
+    /// record replacement, track merging and track glossing return their full authored diff. `pcb.transform_arc_tracks`
     /// returns `arc_tracks.before` and `arc_tracks.after`; a dry run returns that diff without publishing an edit.
     /// `pcb.round_track_corners` returns its `round_track_corners` report, with new arc IDs only when applied.
     /// With `remove_loops` or `dry_run`, `pcb.add_tracks` returns its authored diff and the IDs
@@ -12109,6 +12207,12 @@ impl Session {
         }
         if id == MERGE_TRACKS {
             return self.merge_tracks(params);
+        }
+        if id == GLOSS_TRACKS {
+            return self.gloss_tracks(params);
+        }
+        if id == RETRACE_TRACKS {
+            return self.retrace_tracks(params);
         }
         if id == REPLACE_TRACK_PATH {
             return self.replace_track_path(params);
@@ -12954,8 +13058,10 @@ impl Session {
                     | board::statistics::STATISTICS
                     | board::mass::BOARD_MASS
             )
-            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | UNROUTE_PART | STITCH_ZONES | FENCE_ROUTE)
-                || !board::track::preparation::is_copper_edit(id))
+            && (matches!(
+                id,
+                MERGE_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | UNROUTE_PART | STITCH_ZONES | FENCE_ROUTE
+            ) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -13084,6 +13190,8 @@ impl Session {
                 | board::radius_route::ROUTE_RADIUS
                 | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
+                | GLOSS_TRACKS
+                | RETRACE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_PROPERTY
                 | SET_VIA_NET
@@ -13953,6 +14061,12 @@ impl Session {
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
+            }
+            GLOSS_TRACKS => {
+                self.gloss_tracks(params)?;
+            }
+            RETRACE_TRACKS => {
+                self.retrace_tracks(params)?;
             }
             UNROUTE_PART => {
                 self.unroute_part(params)?;

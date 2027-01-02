@@ -16,6 +16,8 @@ pub(crate) enum Origin {
         class: bool,
     },
     Parallel(usize),
+    /// The board face whose solder-mask opening exposes the copper.
+    MaskFace(crate::board::setup::Side),
     /// A length-matching group finding, carrying the group's persistent UUID and optional
     /// member identity (`None` for group-level unchecked findings).
     MatchingGroup {

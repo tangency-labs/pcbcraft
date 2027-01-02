@@ -163,6 +163,10 @@
   or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- [`pcb.gloss_tracks`](../automation/headless-mcp.md) shortens selected unlocked track chains
+  without crossing obstacles or detaching copper. It supports a dry run and applies in one undo step.
+- [`pcb.retrace_tracks`](../automation/headless-mcp.md) reapplies rule widths to selected
+  tracks without moving their centerlines, with optional widening steps and dry-run reports.
 - Reviewable routing proposals (engine API `board::routing_proposal::RoutingProposal`) project added tracks
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
   against the captured snapshot without editing, and commit all added copper in a single undo

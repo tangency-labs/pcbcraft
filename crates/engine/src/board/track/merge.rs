@@ -96,6 +96,8 @@ pub(crate) struct Plan {
     removed: Vec<Uuid>,
     /// Addressed segments left alone because they are locked, in UUID order.
     locked: Vec<Uuid>,
+    /// Surviving track IDs that inherit a board-local net from an absorbed segment.
+    carried: BTreeMap<Uuid, Uuid>,
 }
 
 impl Plan {
@@ -131,6 +133,8 @@ struct Span {
     high_t: i128,
     low: Point,
     high: Point,
+    /// Original track ID carrying a board-local net assignment for this merged run, if any.
+    local_net_carrier: Option<Uuid>,
 }
 
 impl Span {
@@ -144,7 +148,7 @@ impl Span {
 /// Copper that is not a track: vias on the layers they reach, `None` for all of them, and pads on
 /// their own layers. Each list is
 /// sorted by left edge and keeps its widest item, so a point query visits only nearby copper.
-struct Obstacles {
+pub(super) struct Obstacles {
     vias: Vec<([f64; 4], PadContour, Option<Vec<Uuid>>)>,
     via_width: f64,
     pads: Vec<([f64; 4], PadContour, Vec<Uuid>)>,
@@ -153,7 +157,7 @@ struct Obstacles {
 
 impl Obstacles {
     /// Capture the board's via and pad copper once per plan in bounded batches.
-    async fn new_async(project: &Project, view: BoardView<'_>) -> Self {
+    pub(super) async fn new_async(project: &Project, view: BoardView<'_>) -> Self {
         let mut vias = Vec::with_capacity(view.vias().len());
         for via in view.vias() {
             yield_unit().await;
@@ -180,7 +184,7 @@ impl Obstacles {
     }
 
     /// Whether a via or pad with copper on `layer` touches the round end of a `width_nm` track at `at`.
-    fn touch(&self, at: Point, layer: Uuid, width_nm: i64) -> bool {
+    pub(super) fn touch(&self, at: Point, layer: Uuid, width_nm: i64) -> bool {
         let radius = width_nm as f64 / 2.;
         let (x, y) = (at.x_nm as f64, at.y_nm as f64);
         // Only items whose left edge lies within [x - radius - widest, x + radius] can reach.
@@ -239,7 +243,7 @@ fn line(track: &Track) -> (Line, i128, i128) {
 /// Parse and validate `tracks` against the board's existing tracks, yielding per item.
 /// Admission checks only array shape and bounds; per-item UUID parsing, uniqueness and
 /// board-membership checks run here so large selections do not stall the editor thread.
-async fn selected_ids(params: &Value, tracks: &[Track]) -> Result<BTreeSet<Uuid>, CommandError> {
+pub(super) async fn selected_ids(params: &Value, tracks: &[Track]) -> Result<BTreeSet<Uuid>, CommandError> {
     let Some(raw) = params.get("tracks") else {
         return Ok(BTreeSet::new());
     };
@@ -294,7 +298,16 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
         let (key, start_t, end_t) = line(track);
         let forward = start_t < end_t;
         let (low, high) = if forward { (track.start, track.end) } else { (track.end, track.start) };
-        lines.entry(key).or_default().push(Span { id: track.id, forward, low_t: start_t.min(end_t), high_t: start_t.max(end_t), low, high });
+        let local_net_carrier = project.board.local_nets.copper(track.id).map(|_| track.id);
+        lines.entry(key).or_default().push(Span {
+            id: track.id,
+            forward,
+            low_t: start_t.min(end_t),
+            high_t: start_t.max(end_t),
+            low,
+            high,
+            local_net_carrier,
+        });
     }
     let mut obstacles = None;
     let mut removed = BTreeSet::new();
@@ -318,6 +331,11 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
     let mut plan = Plan { locked, removed: removed.into_iter().collect(), ..Plan::default() };
     for span in survivors {
         yield_unit().await;
+        if let Some(carrier) = span.local_net_carrier
+            && project.board.local_nets.copper(span.id).is_none()
+        {
+            plan.carried.insert(span.id, carrier);
+        }
         let Some(track) = original(&span.id) else { continue };
         let merged = span.track(track);
         if merged != *track {
@@ -329,6 +347,40 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
     plan.before.sort_by_key(|track| track.id);
     plan.after.sort_by_key(|track| track.id);
     plan
+}
+
+/// How far the kept spans of one sweep reach along the line, by board-local net. Kept spans never
+/// start after the span being placed, so one that reaches its far end covers it.
+#[derive(Default)]
+struct Reach {
+    /// `(board-local net, far end, index)` of every kept span.
+    by_net: BTreeSet<(Option<usize>, i128, usize)>,
+    /// `(far end, index)` of every kept span.
+    all: BTreeSet<(i128, usize)>,
+}
+
+impl Reach {
+    fn insert(&mut self, net: Option<usize>, high_t: i128, index: usize) {
+        self.by_net.insert((net, high_t, index));
+        self.all.insert((high_t, index));
+    }
+
+    fn remove(&mut self, net: Option<usize>, high_t: i128, index: usize) {
+        self.by_net.remove(&(net, high_t, index));
+        self.all.remove(&(high_t, index));
+    }
+
+    /// The kept span that can absorb a span on `net` ending at `high_t`. A span with a net takes
+    /// a cover on its own net first, then one without a net; a span without a net takes any.
+    fn covering(&self, net: Option<usize>, high_t: i128) -> Option<usize> {
+        if net.is_none() {
+            return self.all.last().filter(|&&(high, _)| high >= high_t).map(|&(_, index)| index);
+        }
+        [net, None].into_iter().find_map(|net| {
+            let &(_, high, index) = self.by_net.range((net, i128::MIN, 0)..=(net, i128::MAX, usize::MAX)).next_back()?;
+            (high >= high_t).then_some(index)
+        })
+    }
 }
 
 /// The layer, width and board copper shared by every span of one line.
@@ -343,9 +395,10 @@ struct Join<'a> {
 
 impl Join<'_> {
     /// Merge the spans of one line until none can merge, returning whether any span merged.
-    /// Each pass sweeps the spans in order along the line, tracking the furthest-reaching kept
-    /// span and indexing kept spans by their far end. A span covered by the furthest-reaching
-    /// kept span is absorbed into it; otherwise a span starting at any earlier kept span's far
+    /// Each pass sweeps the spans in order along the line, indexing kept spans by their far end
+    /// and by how far each board-local net reaches (see [`Reach`]). A span covered by a kept span
+    /// without a conflicting board-local net is absorbed into it, even when a span of another net
+    /// lies between them; otherwise a span starting at any earlier kept span's far
     /// end joins that span when `continues_straight` holds and the shared end is free (see
     /// [`Self::free_end`]). Every merge removes a span, so the passes end; a later pass absorbs
     /// any intermediate overlapping spans now covered by the extended run and adds joins that
@@ -357,31 +410,33 @@ impl Join<'_> {
             let mut merged = false;
             let mut kept: Vec<Span> = Vec::with_capacity(spans.len());
             let mut by_high: BTreeMap<i128, usize> = BTreeMap::new();
-            let mut furthest = 0usize;
+            let mut reach = Reach::default();
             for span in spans.drain(..) {
                 yield_unit().await;
-                if !kept.is_empty() {
-                    if span.high_t <= kept[furthest].high_t {
-                        self.absorb(&mut kept[furthest], span, ends, removed);
-                        merged = true;
-                        continue;
-                    }
-                    if let Some(&idx) = by_high.get(&span.low_t)
-                        && continues_straight(kept[idx].low, kept[idx].high, span.high)
-                        && self.free_end(kept[idx].high, ends).await
-                    {
-                        by_high.remove(&span.low_t);
-                        self.absorb(&mut kept[idx], span, ends, removed);
-                        by_high.insert(kept[idx].high_t, idx);
-                        furthest = idx;
-                        merged = true;
-                        continue;
-                    }
+                if let Some(idx) = reach.covering(self.local_net(&span), span.high_t) {
+                    reach.remove(self.local_net(&kept[idx]), kept[idx].high_t, idx);
+                    self.absorb(&mut kept[idx], span, ends, removed);
+                    reach.insert(self.local_net(&kept[idx]), kept[idx].high_t, idx);
+                    merged = true;
+                    continue;
+                }
+                if let Some(&idx) = by_high.get(&span.low_t)
+                    && continues_straight(kept[idx].low, kept[idx].high, span.high)
+                    && self.compatible_local_nets(&kept[idx], &span)
+                    && self.free_end(kept[idx].high, ends).await
+                {
+                    by_high.remove(&span.low_t);
+                    reach.remove(self.local_net(&kept[idx]), kept[idx].high_t, idx);
+                    self.absorb(&mut kept[idx], span, ends, removed);
+                    by_high.insert(kept[idx].high_t, idx);
+                    reach.insert(self.local_net(&kept[idx]), kept[idx].high_t, idx);
+                    merged = true;
+                    continue;
                 }
                 let idx = kept.len();
                 by_high.insert(span.high_t, idx);
+                reach.insert(self.local_net(&span), span.high_t, idx);
                 kept.push(span);
-                furthest = idx;
             }
             *spans = kept;
             if !merged {
@@ -420,12 +475,26 @@ impl Join<'_> {
         for end in [into.low, into.high] {
             *ends.entry((self.layer, end.x_nm, end.y_nm)).or_default() += 1;
         }
+        into.local_net_carrier = into.local_net_carrier.or(other.local_net_carrier);
         if other.id < into.id {
             removed.insert(into.id);
             (into.id, into.forward) = (other.id, other.forward);
         } else {
             removed.insert(other.id);
         }
+    }
+
+    /// Whether two spans do not carry conflicting board-local net assignments.
+    fn compatible_local_nets(&self, a: &Span, b: &Span) -> bool {
+        match (self.local_net(a), self.local_net(b)) {
+            (Some(na), Some(nb)) => na == nb,
+            _ => true,
+        }
+    }
+
+    /// The board-local net assigned to a merged run, if any.
+    fn local_net(&self, span: &Span) -> Option<usize> {
+        span.local_net_carrier.and_then(|id| self.project.board.local_nets.copper(id))
     }
 }
 
@@ -454,6 +523,31 @@ async fn prepare(project: &Project, target: BoardTarget, revision: u64, params: 
     }
     let (candidate, added) = build_candidate(project, &plan).await?;
     Ok(PreparedMerge { candidate, added, report: envelope })
+}
+
+/// Plan and apply collinear/duplicate track merges on `active` directly to `project`, updating
+/// `active` to drop absorbed IDs and returning `Some(next)` only when copper changed.
+pub(super) async fn apply_to_project(
+    project: &Arc<Project>,
+    target: BoardTarget,
+    active: &mut BTreeSet<Uuid>,
+) -> Result<Option<Arc<Project>>, CommandError> {
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let plan = plan(project, view, active).await;
+    if !plan.changed() {
+        return Ok(None);
+    }
+    let (candidate, _) = build_candidate(project, &plan).await?;
+    for (index, id) in plan.removed.iter().enumerate() {
+        if index > 0 && index.is_multiple_of(64) {
+            yield_unit().await;
+        }
+        active.remove(id);
+    }
+    Ok(candidate.map(Arc::new))
 }
 
 /// Apply the planned deletions and reshapes to a private board copy, validating geometry and
@@ -487,6 +581,14 @@ async fn build_candidate(project: &Project, plan: &Plan) -> Result<(Option<Proje
     let board = Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if !plan.carried.is_empty()
+        && let Some(nets) = board.local_nets.with_track_fragments_async(&plan.carried, 64).await
+    {
+        board.local_nets = Arc::new(nets);
+    }
+    if let Some(nets) = board.local_nets.without_deleted_objects(board) {
+        board.local_nets = Arc::new(nets);
+    }
     protect_locked(project, &next)?;
     let added: BTreeSet<Uuid> = plan.after.iter().map(|track| track.id).collect();
     Ok((Some(next), added))

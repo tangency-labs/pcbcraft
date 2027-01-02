@@ -7474,6 +7474,112 @@ fn the_live_client_refuses_the_kicad_import_without_connecting() {
     assert!(refused.message().contains("headless"), "{refused}");
 }
 
+/// Glossing a detour over MCP returns the full diff for dry runs without changing revision,
+/// applies in one undoable step, and restores the pre-gloss tracks on one `edit.undo`.
+#[test]
+fn glossing_tracks_over_mcp_returns_the_diff() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board": true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let detour = json!([
+        {"x_nm": 0, "y_nm": 0},
+        {"x_nm": 0, "y_nm": 4_000_000},
+        {"x_nm": 6_000_000, "y_nm": 4_000_000},
+        {"x_nm": 6_000_000, "y_nm": 0}
+    ]);
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board": board.board, "layer": layer, "width_nm": 250_000, "points": detour, "expected_revision": setup.revision()}),
+        )
+        .unwrap();
+    let tracks: Vec<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|track| track.id).collect();
+    assert_eq!(tracks.len(), 3);
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let mut params = json!({
+        "board": board.board,
+        "tracks": tracks,
+        "scope": "selected",
+        "strength": "strong",
+        "dry_run": true,
+        "expected_revision": before["revision"]
+    });
+    let preview = call(&mut server, "execute", json!({"command": pcbcraft_engine::GLOSS_TRACKS, "params": params}));
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview = body(&preview);
+    assert_eq!(preview["revision"], before["revision"]);
+    assert_eq!(preview["gloss_tracks"]["changed"], true);
+    assert_eq!(preview["gloss_tracks"]["dry_run"], true);
+    assert_eq!(preview["gloss_tracks"]["length_before_nm"], 14_000_000);
+    assert_eq!(preview["gloss_tracks"]["length_after_nm"], 6_000_000);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+
+    params["dry_run"] = json!(false);
+    let applied = body(&call(&mut server, "execute", json!({"command": pcbcraft_engine::GLOSS_TRACKS, "params": params})));
+    assert_eq!(applied["gloss_tracks"]["changed"], true);
+    assert_eq!(applied["gloss_tracks"]["dry_run"], false);
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["revision"], applied["revision"]);
+    assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 1);
+    let undone = body(&call(&mut server, "execute", json!({"command": "edit.undo", "params": {}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// Retrace over MCP: the preview reports the rule width without changing the revision, and
+/// apply returns the same report and stores the width.
+#[test]
+fn retrace_width_report_and_preview_over_mcp() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":layer,"width_nm":200_000,
+        "points":[{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let id = setup.project().unwrap().board_view(board).unwrap().tracks()[0].id;
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let mut params = json!({"board":board.board,"tracks":[id],"dry_run":true,"expected_revision":before["revision"]});
+    let command = pcbcraft_engine::RETRACE_TRACKS;
+    let preview = call(&mut server, "execute", json!({"command":command,"inspect":false,"params":params}));
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview = body(&preview);
+    assert_eq!(preview["revision"], before["revision"]);
+    assert_eq!(preview["retrace_tracks"]["segments"][0]["new_width_nm"], 250_000);
+    params["reviewed"] = preview["retrace_tracks"]["changes"].clone();
+    params["dry_run"] = json!(false);
+    let applied = body(&call(&mut server, "execute", json!({"command":command,"inspect":false,"params":params})));
+    assert_eq!(applied["retrace_tracks"], preview["retrace_tracks"]);
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["project"]["boards"][0]["tracks"][0]["width_nm"], 250_000);
+}
+
 /// MCP runs the editor's shove-aware connected drag: one revision-checked reshape stretches the
 /// connected pair, pushes the neighboring rail exactly as the engine command does, refuses a
 /// stale retry without a change, and undoes as one step.

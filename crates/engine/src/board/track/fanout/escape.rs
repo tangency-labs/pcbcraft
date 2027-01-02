@@ -4,7 +4,7 @@ use super::*;
 
 mod drills;
 use crate::board::setup::CopperRole;
-pub(super) use drills::Drills;
+pub(in crate::board::track) use drills::Drills;
 
 /// Escape explicitly selected surface pads to a usable routing layer and open endpoint.
 pub const ESCAPE_PADS: &str = "pcb.escape_pads";

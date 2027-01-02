@@ -322,6 +322,12 @@ impl Coverage {
             if params.get("expected_revision") == Some(&Value::Null) {
                 params["expected_revision"] = json!(revision);
             }
+            if id == "pcb.retrace_tracks" {
+                params["dry_run"] = json!(true);
+                let preview = pair.same_reply("engine.execute", json!({"command":id,"params":params,"inspect":false}));
+                params["dry_run"] = json!(false);
+                params["reviewed"] = preview["retrace_tracks"]["changes"].clone();
+            }
             if id == "pcb.apply_reference_rename" {
                 let report = pair.same_reply("engine.execute", json!({"command":"pcb.preview_reference_renumber","params":{"board":params["board"],"expected_revision":revision},"inspect":false}));
                 params["token"] = report["back_annotation_preview"]["token"].clone();
@@ -1078,6 +1084,12 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_dxf", Payload("dxf"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
+            ("pcb.gloss_tracks", Payload("gloss_tracks"), json!({"board":board,"tracks":[track],"dry_run":true,"expected_revision":null})),
+            (
+                "pcb.retrace_tracks",
+                EditReport("retrace_tracks"),
+                json!({"board":board,"tracks":[track],"widen":{"steps_nm":{(copper.as_str().unwrap()):[400_000]}},"expected_revision":null}),
+            ),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             ("pcb.export_easyeda_pro", Payload("easyeda_pro"), json!({})),

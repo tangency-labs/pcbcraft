@@ -1555,6 +1555,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
+                | pcbcraft_engine::GLOSS_TRACKS
+                | pcbcraft_engine::RETRACE_TRACKS
                 | pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                 | pcbcraft_engine::CHOOSE_TEST_POINTS

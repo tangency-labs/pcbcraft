@@ -3369,6 +3369,7 @@ pub(in crate::board) use holes::{drilled_holes, same_net as same_drill_net, viol
 mod mask;
 mod mask_bridge;
 pub(in crate::board) mod parallel;
+pub(in crate::board) use parallel::{LongRuns, RunId, long_runs, worse_runs};
 pub(crate) mod placement;
 pub(super) mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.

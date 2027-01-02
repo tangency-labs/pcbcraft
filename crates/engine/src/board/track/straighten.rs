@@ -576,6 +576,19 @@ pub(super) struct Reserved {
 }
 
 impl Reserved {
+    /// Protect the same pair and length constraints during track cleanup edits.
+    pub(super) fn for_cleanup(project: &Project, view: BoardView<'_>, query: &ClearanceQuery) -> Result<Self, CommandError> {
+        if project.differential_pairs().is_empty() && project.board.matching_groups.is_empty() {
+            return Ok(Self::default());
+        }
+        Self::new(project, view, query, &Accepted::new(project)?)
+    }
+
+    /// Stable exclusion reason for a protected track.
+    pub(super) fn reason(&self, object: &crate::board::clearance::Object) -> Option<&'static str> {
+        self.skip(object).map(Skip::reason)
+    }
+
     /// Resolve the board's differential pairs and matching groups. A net that no longer exists
     /// has no copper to protect and is passed over.
     ///
@@ -824,6 +837,11 @@ pub(super) fn still_joined(before: &Copper, after: &Copper) -> bool {
         && before.vias.iter().all(|(via, &island)| keeps(island, after.vias.get(via)))
 }
 
+/// Whether the board carries at least one zone whose net is active and therefore fills.
+pub(super) fn has_active_zones(project: &Project, target: BoardTarget) -> bool {
+    project.board_view(target).is_some_and(|view| view.zones().iter().any(|zone| project.zone_net_state(zone.net) == "active"))
+}
+
 /// Whether `after` joins exactly the pads and vias that `before` joins: none come apart, and no
 /// two islands of `before` become one, so the change makes no new connection through a zone.
 pub(super) fn same_islands(before: &Copper, after: &Copper) -> bool {
@@ -835,20 +853,20 @@ pub(super) fn same_islands(before: &Copper, after: &Copper) -> bool {
         && before.vias.iter().all(|(via, &island)| keeps(island, after.vias.get(via)))
 }
 
-/// Whether the zones, filled around the copper of `next`, join everything they join now. A board
-/// whose zones cannot be filled shows nothing, so it counts as a loss. `before` keeps the current
-/// fill for the next call. `host` calculates the fills in the browser.
+/// The zones filled around the copper of `next`, or `None` when they cannot be filled now or then.
+/// `before` keeps the current fill for the next call. `host` calculates the fills in the browser.
 ///
 /// # Errors
 /// `Unavailable` when the job is canceled, which the fill samples while it runs.
-async fn zones_still_join(
+pub(super) async fn fill_before_and_after(
     project: &Arc<Project>,
     target: BoardTarget,
     next: &Arc<Project>,
     before: &mut Option<Arc<Fill>>,
     canceled: &AtomicBool,
     host: &HostFill,
-) -> Result<bool, CommandError> {
+    canceled_message: &str,
+) -> Result<Option<Arc<Fill>>, CommandError> {
     let fill = async |board: &Arc<Project>| match host.request(board).await {
         Some(fill) => fill.ok(),
         None => crate::board::fill::compute_cancellable(board.board_view(target)?, Some(canceled), &mut |_| {}).ok(),
@@ -861,8 +879,27 @@ async fn zones_still_join(
     }
     let after = if before.is_some() { fill(next).await } else { None };
     if canceled.load(Ordering::Acquire) {
-        return Err(CommandError::Unavailable("Straightening was canceled.".into()));
+        return Err(CommandError::Unavailable(canceled_message.into()));
     }
+    Ok(after)
+}
+
+/// Whether the zones, filled around the copper of `next`, join everything they join now. A board
+/// whose zones cannot be filled shows nothing, so it counts as a loss. `before` keeps the current
+/// fill for the next call. `host` calculates the fills in the browser.
+///
+/// # Errors
+/// `Unavailable` when the job is canceled, which the fill samples while it runs.
+pub(super) async fn zones_still_join(
+    project: &Arc<Project>,
+    target: BoardTarget,
+    next: &Arc<Project>,
+    before: &mut Option<Arc<Fill>>,
+    canceled: &AtomicBool,
+    host: &HostFill,
+    canceled_message: &str,
+) -> Result<bool, CommandError> {
+    let after = fill_before_and_after(project, target, next, before, canceled, host, canceled_message).await?;
     Ok(before.as_ref().zip(after.as_ref()).is_some_and(|(before, after)| still_joined(&before.copper, &after.copper)))
 }
 
@@ -961,7 +998,7 @@ pub(super) async fn prepare(
                 cutting.insert(routes[index].unit);
             }
         }
-        if cutting.is_empty() || zones_still_join(project, target, &next, &mut before, canceled, host).await? {
+        if cutting.is_empty() || zones_still_join(project, target, &next, &mut before, canceled, host, "Straightening was canceled.").await? {
             break (edit, Some(next));
         }
         let (held, left): (BTreeSet<usize>, _) = selected.into_iter().partition(|&index| cutting.contains(&chains.owner[index]));

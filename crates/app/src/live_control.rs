@@ -1862,12 +1862,13 @@ impl PcbApp {
                 .prepare_matching_group_edit(&command, &request.body()["params"]["params"])
                 .map(|job| RemoteEditJob::MatchingGroup(Box::new(job)))
         } else {
-            let prepared = if command == pcbcraft_engine::MERGE_TRACKS {
-                let params = request.take_command_params();
-                self.session.prepare_copper_edit_owned(&command, params)
-            } else {
-                self.session.prepare_copper_edit(&command, &request.body()["params"]["params"])
-            };
+            let prepared =
+                if matches!(command.as_str(), pcbcraft_engine::MERGE_TRACKS | pcbcraft_engine::GLOSS_TRACKS | pcbcraft_engine::RETRACE_TRACKS) {
+                    let params = request.take_command_params();
+                    self.session.prepare_copper_edit_owned(&command, params)
+                } else {
+                    self.session.prepare_copper_edit(&command, &request.body()["params"]["params"])
+                };
             prepared.map(|job| {
                 let job = if Self::inspect_via_array(&command, &request) { job.with_via_inspection() } else { job };
                 RemoteEditJob::Copper(Box::new(job))
@@ -5894,6 +5895,149 @@ mod copper_tests {
         assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), cur_revision + 1);
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+    }
+
+    /// An effectful deferred `pcb.gloss_tracks` apply runs on the copper worker and acquires
+    /// `RequestAuthority::grant_commit` right before publication; losing the grant leaves board
+    /// and undo history unchanged, while `dry_run` leaves the grant untouched.
+    #[test]
+    fn remote_gloss_tracks_requires_commit_grant_before_publication() {
+        let (mut app, ctx, base) = fixture();
+        let mut route = base["params"]["params"].clone();
+        route["points"] = json!([
+            {"x_nm": 0, "y_nm": 10_000_000},
+            {"x_nm": 0, "y_nm": 14_000_000},
+            {"x_nm": 6_000_000, "y_nm": 14_000_000},
+            {"x_nm": 6_000_000, "y_nm": 10_000_000},
+        ]);
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &route).unwrap();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let tracks: Vec<_> = app.session.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| t.id).collect();
+        assert_eq!(tracks.len(), 3);
+        let before = app.session.snapshot().unwrap();
+        let before_bytes = pcbcraft_engine::persistence::encode_documents(before.clone()).unwrap();
+        let revision = app.session.revision();
+        let make_body = |expected_revision: u64, dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":pcbcraft_engine::GLOSS_TRACKS,"inspect":false,"params":{
+                "board":target.board,"tracks":tracks,"strength":"strong","dry_run":dry_run,"expected_revision":expected_revision}}})
+        };
+        assert!(app.defer_copper(&make_body(revision, false)));
+
+        let (req, reply, preview_authority) = request(&app, make_body(revision, true));
+        app.start_remote_copper(&ctx, req, false);
+        let preview = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("preview completes");
+        assert_eq!(preview["result"]["gloss_tracks"]["changed"], json!(true));
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        let (req, reply, lost_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
+        let refused = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("lost-grant apply returns cancellation");
+        assert_eq!(refused["code"], json!("cancelled"), "{refused}");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+
+        let (req, reply, live_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        let applied = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("live-grant apply completes");
+        assert_eq!(applied["result"]["revision"], json!(revision + 1), "{applied}");
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(app.session.revision(), revision + 1);
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+    }
+
+    /// An effectful deferred `pcb.retrace_tracks` apply runs on the copper worker and acquires
+    /// `RequestAuthority::grant_commit` right before publication; losing the grant leaves board
+    /// and undo history unchanged, while `dry_run` leaves the grant untouched.
+    #[test]
+    fn remote_retrace_tracks_requires_commit_grant_before_publication() {
+        let (mut app, ctx, base) = fixture();
+        let layer = base["params"]["params"]["layer"].clone();
+        let mut route = base["params"]["params"].clone();
+        route["width_nm"] = json!(200_000);
+        route["points"] = json!([{"x_nm": 0, "y_nm": 10_000_000}, {"x_nm": 6_000_000, "y_nm": 10_000_000}]);
+        app.session.apply(pcbcraft_engine::ADD_TRACKS, &route).unwrap();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let tracks: Vec<_> = app.session.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| t.id).collect();
+        assert_eq!(tracks.len(), 1);
+        let before = app.session.snapshot().unwrap();
+        let before_bytes = pcbcraft_engine::persistence::encode_documents(before.clone()).unwrap();
+        let revision = app.session.revision();
+        let make_body = |expected_revision: u64, dry_run: bool| {
+            json!({"method":"engine.execute","params":{"command":pcbcraft_engine::RETRACE_TRACKS,"inspect":false,"params":{
+                "board":target.board,"tracks":tracks,"widen":{"steps_nm":{(layer.as_str().unwrap()):[400_000]}},
+                "dry_run":dry_run,"expected_revision":expected_revision}}})
+        };
+        assert!(app.defer_copper(&make_body(revision, false)));
+
+        let (req, reply, preview_authority) = request(&app, make_body(revision, true));
+        app.start_remote_copper(&ctx, req, false);
+        let preview = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("retrace preview completes");
+        assert_eq!(preview["result"]["retrace_tracks"]["changed"], json!(true));
+        assert_eq!(preview["result"]["retrace_tracks"]["segments"][0]["new_width_nm"], json!(400_000));
+        let make_body = |revision, dry_run| {
+            let mut body = make_body(revision, dry_run);
+            body["params"]["params"]["reviewed"] = preview["result"]["retrace_tracks"]["changes"].clone();
+            body
+        };
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        let (req, reply, lost_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
+        let refused = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("lost-grant retrace apply returns cancellation");
+        assert_eq!(refused["code"], json!("cancelled"), "{refused}");
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+
+        let (req, reply, live_authority) = request(&app, make_body(revision, false));
+        app.start_remote_copper(&ctx, req, false);
+        let applied = (0..500)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("live-grant retrace apply completes");
+        assert_eq!(applied["result"]["revision"], json!(revision + 1), "{applied}");
+        assert_eq!(applied["result"]["retrace_tracks"], preview["result"]["retrace_tracks"]);
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(app.session.revision(), revision + 1);
+        assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks()[0].width_nm, 400_000);
         app.session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
     }

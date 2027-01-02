@@ -346,6 +346,99 @@ that holds a relation's footprint is shorted, the merge is refused with
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
 
+`pcb.gloss_tracks` takes explicit `board`, `expected_revision` and `tracks` (unique
+UUIDs). `scope` defaults to `selected`; `strength` is `off` (merge only), `weak`
+(local shortcuts), or `strong` (longer shortcuts, the default). Shortcuts keep
+45° postures and respect outline, copper clearance and hole-to-copper rules. The
+result must also pass the full design check without a new finding, such as a parallel
+run over its limit or a thermal pad left with too few spokes, even when another finding of the
+same kind goes away; otherwise gloss is refused with the finding and makes no edits. A chain with a
+physical attachment away from its retained ends is not shortened, even when
+that attachment touches the middle of a segment. A shortcut is also not used if it would
+touch a connected track, pad or via that does not touch an end of the chain, or if it would meet
+a connected track away from the end that the track touches. Locked tracks, differential
+pairs, length-matched nets or paths and chains with conflicting board-local nets
+(`local_nets`) are excluded and reported in `skipped`;
+an unresolvable matching-group path refuses with `unavailable` without edits.
+Strong gloss revisits chains until a full sweep makes no changes, so repeating it
+on the surviving selection is a no-op. Boards containing circular arc tracks or
+teardrops are refused with `unavailable` without edits.
+
+The result is `revision` plus `gloss_tracks`: `before` and `after` track records,
+`removed`, `reshaped` and `locked` UUIDs, `skipped` exclusions (`reason` and
+`tracks`), lengths in nm and corner counts before
+and after, `scope`, `strength`, `changed` and `dry_run`. A dry run or a no-op
+leaves revision and history unchanged; an applied gloss is one undo step. The
+15 MiB report cap and the 8,192-entry clearance working overlay are independent.
+The overlay counts hidden source and replacement legs plus temporary work for
+the current chain; unchanged chains release their slots. If either limit is
+exceeded, or strong gloss cannot establish a fixed point within its bounded
+search, gloss returns `cap_exceeded` without edits. Gloss fewer tracks at once.
+
+`pcb.retrace_tracks` takes an explicit `board`, `expected_revision`, and one of `tracks`
+(straight track UUIDs), `target` (one scoped net), `targets` (a list of scoped nets) or
+`all_routes: true`. Select 1–512 segments. Centerlines stay fixed. By default only exact
+widening to the effective preferred width is proposed. `match_preferred: true` also permits
+narrowing. Independently, `largest_fit: true` accepts partial widths up to the target;
+it cannot authorize narrowing by itself. Pair and length-matched tracks are excluded.
+
+Preview with `dry_run: true`. Review `retrace_tracks.segments` (track, layer, endpoints,
+old, requested and achieved widths, narrowing flag, steps and stop). Copy the returned
+`retrace_tracks.changes` map into `reviewed`, deleting any unwanted track keys. Repeat
+the same request with `dry_run: false` and the preview revision as `expected_revision`.
+Each selected entry must match the recomputed revision and widths. The command rechecks
+the combination with excluded copper restored and refuses an unsafe subset rather than
+adjusting it. An empty map commits nothing. Cancel by discarding the preview.
+
+Both retracing and
+stepped widening stop at footprint track restrictions and name the blocking area in
+`stop.blocker` with `stop.reason: "rule_area"`.
+With partial fits enabled, it reports the largest legal width and the blocker.
+A track that no width suits keeps its original width and says why, and the others are
+planned around it: `clearance`, `outline`, `rule_area` or `hole_to_copper` when the narrowest
+allowed width is already blocked, `attachment` when the new width would lose a contact,
+`pad_limit` when a joined land is narrower than the minimum, and `minimum_width` when the
+preferred width is. With `largest_fit` it is listed in `narrowed` too.
+
+The result must also pass the full design check without a new finding. A parallel run limit
+reports `parallel_run` and a track of the other net. Exact retracing keeps the original width
+when the target would break the limit. It rules out widths that fail even on their own
+before testing the remaining changes together. If two targets fit separately but would
+break the limit together, neither wins by selection order. With `largest_fit`, tracks that
+share a limiting run start with the same growth allowance, up to their respective targets. An existing overlong
+run (including a waived one) does not rule out growth elsewhere that neither lengthens it nor adds contributors.
+A track whose new width causes another finding is limited alone, and the others are planned
+again. Partial growth is checked against the resulting widths, including space freed by a
+narrower neighbour. Without partial fits, or when narrowing causes the finding, the track
+keeps its original width. Explicit
+steps are undone one at a time. `stop` names the rule and what it is about: `zone_connectivity`
+when refilled zones would join or cut pads and vias (the zone), `thermal_spokes` when a pad would
+keep too few spokes (the pad), `solder_mask_bridge`, `hole_to_copper`, `zone_fill` or
+`design_rule`. Findings are compared one by one: restoring a thermal spoke at one pad cannot
+pay for losing one at another, nor may a different track enter an already bridged opening.
+If a changed design report exceeds the 10,000 retained findings, retrace and gloss return
+`cap_exceeded` rather than relying on totals alone. The request is refused when the board's
+zones cannot be filled to begin with, or when a reviewed subset is unsafe on its own. Every selected
+track is planned against the same state. Exact retrace retries dependent changes together:
+a narrower track can free space for growth that keeps another junction connected. Tracks that
+still wait are planned again beside the accepted widths until nothing more changes. When two
+selected tracks would both grow into the same gap, `largest_fit` shares the available growth
+and reports the limiting clearance.
+A discrete widening step that would cause a clash is skipped for both tracks. Locked tracks
+are unchanged. Boards containing circular arc tracks or teardrops are refused with `unavailable`
+without edits. Optional `widen: {"steps_nm":{"<copper-layer-uuid>":[300000,400000]}}`
+must be that object (a positional array is refused), names each layer once (spellings of one
+UUID that differ only in case are refused), takes at most 16 distinct sizes per layer and
+sorts each list if needed. Steps above the preferred width stop at clearance, outline, or a
+joined pad/via width; each step is tried for all tracks at once, and a narrowed track does not
+widen. The default `widen_scope: "segment"` keeps partial gains; `"whole_track"` rolls back a
+failed step for its complete selected, unbranched endpoint-connected run. A locked segment
+splits such a run, so the unlocked parts on each side widen as separate runs. A dry run returns
+the same report without changing the revision; apply is one undo step prepared on the copper
+worker. Reports exceeding 1 MiB are refused with `cap_exceeded` without edits. The report lists
+per-track widths, steps and stop reasons, preferred-width narrowings, and skipped locked tracks.
+This base does not supply a maximum-width rule, cleanup exemption flag, or same-net spacing rule.
+
 `pcb.straighten_tracks` takes an explicit `board`, `expected_revision` and either
 `tracks` (unique UUIDs) or `target` (a net class target, for every track of that net),
 and removes detours and needless corners in one undo step. With `dry_run` true it only

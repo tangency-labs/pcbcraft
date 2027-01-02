@@ -181,9 +181,21 @@ impl ParallelCheck {
     /// nets each cost one unit; unfinished work carries over between steps, and the findings do
     /// not depend on the budget. A zero budget does no work.
     pub(super) fn step(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize, found: &mut Findings) -> bool {
+        self.advance(view, geometry, budget, &mut |_, finding| found.push(finding))
+    }
+
+    /// [`Self::step`], handing each finding to `emit` with the run it is about, or `None` for a
+    /// limit that could not be checked.
+    fn advance(
+        &mut self,
+        view: BoardView<'_>,
+        geometry: &BoardGeometry,
+        budget: usize,
+        emit: &mut dyn FnMut(Option<(usize, Key)>, Violation),
+    ) -> bool {
         for _ in 0..budget {
             if let Some((index, message)) = self.unavailable.next() {
-                found.push(Violation {
+                let finding = Violation {
                     origin: super::Origin::Parallel(index),
                     kind: Kind::ParallelRunUnavailable,
                     message,
@@ -192,7 +204,8 @@ impl ParallelCheck {
                     clearance: None,
                     nets: Vec::new(),
                     measure: None,
-                });
+                };
+                emit(None, finding);
                 continue;
             }
             if let Some(candidates) = &mut self.candidates {
@@ -211,7 +224,7 @@ impl ParallelCheck {
                 && let Some((key, runs)) = self.runs.pop_first()
             {
                 if let Some(finding) = self.finding(view, geometry, net, key, &runs) {
-                    found.push(finding);
+                    emit(Some((net, key)), finding);
                 }
                 continue;
             }
@@ -300,6 +313,46 @@ impl ParallelCheck {
             measure: Some(super::Measure { gap_limit: Some(limit.gap.round() as i64), ..super::Measure::new(length, limit.length.round() as i64) }),
         })
     }
+}
+
+/// One run: the inspected net, then the limit, the other net and the two layers.
+pub(in crate::board) type RunId = (usize, (usize, usize, usize, usize));
+
+/// Runs longer than a saved limit allows.
+pub(in crate::board) type LongRuns = BTreeMap<RunId, Violation>;
+
+/// Every parallel run over its limit, yielding between bounded steps. Track widths come from
+/// `view`, so a caller that changes only widths can reuse the `geometry` of the board it started from.
+pub(in crate::board) async fn long_runs(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    context: Option<&crate::board::class_rules::Context>,
+    rules: &[ParallelRun],
+) -> LongRuns {
+    let mut check = ParallelCheck::new(view, geometry, context, rules);
+    let mut runs = BTreeMap::new();
+    while !check.advance(view, geometry, 64, &mut |run, finding| {
+        if let Some(run) = run {
+            runs.insert(run, finding);
+        }
+    }) {
+        crate::board::work::yield_unit().await;
+    }
+    runs
+}
+
+/// Runs added, lengthened or extended to new contributors. The checker emits sorted item IDs.
+pub(in crate::board) fn worse_runs(before: &LongRuns, after: &LongRuns) -> Vec<RunId> {
+    let length = |finding: &Violation| finding.measure.map_or(0, |measure| measure.value);
+    after
+        .iter()
+        // Already rounded to nanometres: any extra allowance would accumulate on repeat.
+        .filter(|(run, finding)| {
+            let Some(old) = before.get(run) else { return true };
+            length(finding) > length(old) || finding.items.iter().any(|item| old.items.binary_search(item).is_err())
+        })
+        .map(|(&run, _)| run)
+        .collect()
 }
 
 /// Widest gap on one layer and between neighbouring layers across `limits`.

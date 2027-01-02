@@ -44,6 +44,8 @@ pub fn is_copper_edit(command: &str) -> bool {
             | SET_VIA_SPAN
             | DELETE_TRACKS
             | MERGE_TRACKS
+            | GLOSS_TRACKS
+            | RETRACE_TRACKS
             | unroute::UNROUTE_CONNECTION
             | unroute::part::UNROUTE_PART
             | crate::STITCH_ZONES
@@ -73,6 +75,7 @@ fn reject_short(defer: bool, deferred: &mut Option<CommandError>, error: Command
 fn refuse_relation_loss(command: &str, disclosure: &crate::board::relations::Disclosure) -> Result<(), CommandError> {
     match command {
         MERGE_TRACKS => disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED),
+        GLOSS_TRACKS => disclosure.refuse_decisions(gloss::WOULD_LOSE, gloss::REMAP_REQUIRED),
         super::straighten::STRAIGHTEN_TRACKS => disclosure.refuse_decisions(super::straighten::WOULD_LOSE, super::straighten::REMAP_REQUIRED),
         _ => disclosure.require_no_decisions(),
     }
@@ -501,13 +504,18 @@ pub struct CopperEditJob {
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
     parallel_fix: Option<Box<super::parallel_fix::Planner>>,
-    /// The zone fills a straightening asks the browser for while it is planned.
+    /// The zone fills a straightening, gloss or retrace asks the browser for while it is planned.
     host_fill: super::host_fill::HostFill,
     /// The zone fill an isolated browser worker is calculating for this edit.
     fill_worker: Option<crate::board::fill::FillJob>,
     /// That worker's fill, or why the zones could not be filled.
     worker_fill: Option<Result<Arc<crate::board::fill::Fill>, String>>,
     merge_report_budget: usize,
+    gloss: Option<gloss::Planner>,
+    gloss_report_budget: usize,
+    gloss_sweep_limit: usize,
+    retrace: Option<retrace::Planner>,
+    retrace_report_budget: usize,
     report: Option<Value>,
     created: Option<CreatedCopper>,
     /// Keep the sharp edit while the browser projects its contacts in bounded batches.
@@ -629,18 +637,25 @@ impl Session {
         Ok(job)
     }
 
-    /// Validate a copper edit on admission; for `MERGE_TRACKS` check only O(1) `tracks` array
-    /// bounds here and defer per-element UUID/uniqueness/membership validation to the resumable
-    /// planner so large selections do not stall the editor thread.
+    /// Validate a copper edit on admission; for `MERGE_TRACKS` and `GLOSS_TRACKS` check only
+    /// O(1) `tracks` array bounds here and defer per-element UUID/uniqueness/membership validation
+    /// to the resumable planner so large selections do not stall the editor thread.
     fn validate_copper_admission(&self, command: &str, params: &Value) -> Result<(), CommandError> {
-        if command != MERGE_TRACKS {
+        if !matches!(command, MERGE_TRACKS | GLOSS_TRACKS) {
             return self.validate_project_command(command, params);
         }
         let Some(given) = params.as_object() else {
             return self.validate_project_command(command, params);
         };
-        if let Some(extra) = given.keys().find(|k| !matches!(k.as_str(), "board" | "expected_revision" | "tracks" | "dry_run")) {
-            return Err(CommandError::InvalidParams(format!("`{MERGE_TRACKS}` has no parameter `{extra}`")));
+        let allowed = |k: &str| {
+            if command == GLOSS_TRACKS {
+                matches!(k, "board" | "expected_revision" | "tracks" | "scope" | "strength" | "dry_run")
+            } else {
+                matches!(k, "board" | "expected_revision" | "tracks" | "dry_run")
+            }
+        };
+        if let Some(extra) = given.keys().find(|k| !allowed(k.as_str())) {
+            return Err(CommandError::InvalidParams(format!("`{command}` has no parameter `{extra}`")));
         }
         let Some(ids) = given.get("tracks").and_then(Value::as_array) else {
             return self.validate_project_command(command, params);
@@ -686,7 +701,13 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("A joint displacement requires expected_revision.".into()));
         }
-        let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        // These planners model straight segments only, even when other copper jobs can handle arcs.
+        if matches!(command, GLOSS_TRACKS | RETRACE_TRACKS) {
+            let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            view.require_no_arcs().map_err(CommandError::Unavailable)?;
+        }
         let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
         Ok((command, target))
     }
@@ -741,6 +762,11 @@ impl Session {
             fill_worker: None,
             worker_fill: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
+            gloss: None,
+            gloss_report_budget: GLOSS_REPORT_MAX_BYTES,
+            gloss_sweep_limit: gloss::MAX_STRONG_SWEEPS,
+            retrace: None,
+            retrace_report_budget: RETRACE_REPORT_MAX_BYTES,
             report: None,
             created: None,
             rounding: None,
@@ -801,6 +827,27 @@ impl Session {
         job.merge_report_budget = report_budget;
         Ok(job)
     }
+
+    /// Prepare a track gloss with explicit report byte and sweep budgets.
+    pub(super) fn prepare_gloss_tracks_with_limits(
+        &self,
+        params: &Value,
+        report_budget: usize,
+        sweep_limit: usize,
+    ) -> Result<CopperEditJob, CommandError> {
+        let mut job = self.prepare_copper_edit(GLOSS_TRACKS, params)?;
+        job.gloss_report_budget = report_budget;
+        job.gloss_sweep_limit = sweep_limit;
+        Ok(job)
+    }
+
+    /// Prepare a track retrace with an explicit report byte budget.
+    pub(super) fn prepare_retrace_tracks_within(&self, params: &Value, report_budget: usize) -> Result<CopperEditJob, CommandError> {
+        let mut job = self.prepare_copper_edit(RETRACE_TRACKS, params)?;
+        job.retrace_report_budget = report_budget;
+        Ok(job)
+    }
+
     /// Consume an engine-validated candidate in one shared history transaction. Another session,
     /// reopening, rule/geometry edit or Undo/Redo makes the prepared source stale before publication.
     /// A regenerated candidate is already validated; publication does not rebuild its geometry.
@@ -1081,6 +1128,84 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Advance pull-tight track glossing in bounded resumable units. Dropping the job cancels
+    /// remaining sweeps cleanly; finished candidates undergo shared copper contact, class-rule
+    /// and relation validation once before commit.
+    fn advance_gloss(&mut self, budget: usize) -> Result<bool, CommandError> {
+        let source = &self.context.source;
+        let report_budget = self.gloss_report_budget;
+        let sweep_limit = self.gloss_sweep_limit;
+        let planner = self.gloss.get_or_insert_with(|| {
+            gloss::Planner::new(source.clone(), self.params.clone(), report_budget, sweep_limit, self.canceled.clone(), self.host_fill.clone())
+        });
+        let prepared = planner.step(budget);
+        self.work = planner.completed();
+        let Some(prepared) = prepared else { return Ok(false) };
+        self.gloss = None;
+        let gloss::PreparedGloss { candidate, added, report } = prepared?;
+        self.candidate = candidate.map(Arc::new);
+        self.added = added;
+        self.report = Some(report);
+        if let Some(candidate) = &self.candidate
+            && !self.added.is_empty()
+            && has_placed_net_ties(candidate)
+        {
+            let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+        }
+        if self.candidate.is_none() {
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        if self.added.is_empty()
+            && self.candidate.as_ref().is_some_and(|candidate| candidate.board.teardrops.is_empty() && !has_placed_net_ties(candidate))
+        {
+            if self.enter_post_edit_contacts()? {
+                return Ok(false);
+            }
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        self.phase = 1;
+        self.work = 0;
+        Ok(false)
+    }
+
+    /// Advance fixed-centerline track retracing in bounded resumable units: first prepare
+    /// the shared clearance query incrementally, then step the retrace/widen planner.
+    fn advance_retrace(&mut self, budget: usize) -> Result<bool, CommandError> {
+        if self.retrace.is_none() {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Retrace obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            let source = &self.context.source;
+            self.retrace = Some(retrace::Planner::new(
+                source.clone(),
+                query,
+                self.params.clone(),
+                self.retrace_report_budget,
+                self.canceled.clone(),
+                self.host_fill.clone(),
+            ));
+        }
+        let planner = self.retrace.as_mut().ok_or_else(|| CommandError::Unavailable("Retrace planner unavailable.".into()))?;
+        let prepared = planner.step(budget);
+        self.work = planner.completed();
+        let Some(prepared) = prepared else { return Ok(false) };
+        self.retrace = None;
+        let retrace::PreparedRetrace { candidate, report } = prepared?;
+        self.candidate = candidate.map(Arc::new);
+        self.report = Some(report);
+        if self.enter_post_edit_contacts()? {
+            return Ok(false);
+        }
+        self.finish_prepared()?;
+        Ok(true)
+    }
+
     /// Prepare the shared clearance query, then plan the fan-out in bounded units (one per
     /// candidate spot) so the host can cancel between batches. Hand candidates, including
     /// signal escape previews, to the shared contact and class-rule phases. Plane previews
@@ -1137,7 +1262,7 @@ impl CopperEditJob {
     /// # Errors
     /// Why the board could not be encoded for the worker.
     pub fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
-        if self.command == super::straighten::STRAIGHTEN_TRACKS {
+        if matches!(self.command, super::straighten::STRAIGHTEN_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS) {
             self.host_fill.serve();
             return None;
         }
@@ -1196,7 +1321,7 @@ impl CopperEditJob {
         }
         let mut job = self.fill_worker.take().ok_or("No isolated zone fill was requested.")?;
         let fill = job.accept_worker_fill(response)?;
-        if self.command == super::straighten::STRAIGHTEN_TRACKS {
+        if matches!(self.command, super::straighten::STRAIGHTEN_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS) {
             self.host_fill.answer(Some(fill));
         } else {
             self.worker_fill = Some(fill);
@@ -1232,6 +1357,12 @@ impl CopperEditJob {
         }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == GLOSS_TRACKS && self.phase == 0 {
+            return Progress { stage: "Glossing tracks", completed: self.work, total: self.work.saturating_add(1) };
+        }
+        if self.command == RETRACE_TRACKS && self.phase == 0 {
+            return Progress { stage: "Retracing tracks", completed: self.work, total: self.work.saturating_add(1) };
         }
         if matches!(self.command, crate::STITCH_ZONES | crate::FENCE_ROUTE) && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
@@ -1321,6 +1452,8 @@ impl CopperEditJob {
         self.stitch = None;
         self.unroute = None;
         self.merge = None;
+        self.gloss = None;
+        self.retrace = None;
         self.fanout = None;
         self.parallel_fix = None;
         self.fill_worker = None;
@@ -1373,6 +1506,7 @@ impl CopperEditJob {
                 self.finalize = None;
                 self.loop_keep.clear();
                 self.loop_planner = None;
+                self.loop_members = None;
                 self.replacement_validation = None;
                 self.arc_contacts = None;
                 self.result = Some(Err(error));
@@ -1495,10 +1629,14 @@ impl CopperEditJob {
     /// `remove_loops` or `dry_run` was requested without running the planner), reconciling
     /// `removed_teardrops` against the final regenerated board so dry runs match applied edits.
     fn take_loop_removal_report(&mut self, candidate: Option<&Project>) -> (Option<LoopRemovalReport>, Vec<Uuid>, Vec<Uuid>, bool) {
-        let (remove_loops, dry_run, _) = loop_flags(self.command, &self.params);
+        let (remove_loops, mut dry_run, _) = loop_flags(self.command, &self.params);
+        let synthesize_loop = remove_loops || dry_run;
+        if matches!(self.command, MERGE_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS) {
+            dry_run = self.params["dry_run"].as_bool().unwrap_or(false);
+        }
         let (added_tracks, added_vias) = self.collect_added_copper(candidate);
         let mut loop_removal = self.loop_removal.take().or_else(|| {
-            if remove_loops || dry_run {
+            if synthesize_loop {
                 Some(LoopRemovalReport {
                     skipped_copper_collisions: remove_loops && self.allows_copper_collisions(),
                     added_tracks: added_tracks.clone(),
@@ -2176,6 +2314,12 @@ impl CopperEditJob {
         if matches!(self.command, MERGE_TRACKS | super::straighten::STRAIGHTEN_TRACKS) && self.phase == 0 {
             return self.advance_merge(budget);
         }
+        if self.command == GLOSS_TRACKS && self.phase == 0 {
+            return self.advance_gloss(budget);
+        }
+        if self.command == RETRACE_TRACKS && self.phase == 0 {
+            return self.advance_retrace(budget);
+        }
         if matches!(self.command, fanout::FANOUT_PADS | ESCAPE_PADS) && self.phase == 0 {
             return self.advance_fanout(budget);
         }
@@ -2414,6 +2558,7 @@ impl CopperEditJob {
                     if needs_relations || needs_via_pads {
                         builder.begin_pad_contacts();
                         builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
+                        self.relation_only_contacts = false;
                         self.relation_pad_contacts = true;
                         self.phase = 3;
                         self.work = 0;

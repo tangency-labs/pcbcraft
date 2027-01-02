@@ -424,12 +424,16 @@ fn index_command(cmd: SearchableCommand<'_>) -> IndexedCommand {
 fn score_command(cmd: &IndexedCommand, query_lower: &str, query_norm: &str, tokens: &[QueryToken]) -> Option<(MatchClass, u32)> {
     let mut bonus = 0u32;
 
-    // Whole-query exact and prefix bonuses.
+    // Whole-query exact and prefix bonuses. A single-word query earns the substring bonus only
+    // at a word start so an accidental mid-word infix (such as `"trace"` inside `"retrace"`)
+    // does not outrank a curated EDA synonym (`"trace"` -> `"Route Track"`).
+    let single_word = tokens.len() == 1 && matches!(tokens.first(), Some(QueryToken::Word(_)));
+    let id_substring = if single_word { cmd.id_tokens.iter().any(|word| word.starts_with(query_lower)) } else { cmd.id_lower.contains(query_lower) };
     if cmd.id_lower == query_lower {
         bonus = bonus.saturating_add(10_000);
     } else if cmd.id_lower.starts_with(query_lower) {
         bonus = bonus.saturating_add(4_000);
-    } else if query_lower.len() >= 2 && cmd.id_lower.contains(query_lower) {
+    } else if query_lower.len() >= 2 && id_substring {
         bonus = bonus.saturating_add(1_500);
     }
 
@@ -437,12 +441,9 @@ fn score_command(cmd: &IndexedCommand, query_lower: &str, query_norm: &str, toke
         bonus = bonus.saturating_add(9_000);
     } else if cmd.title_lower.starts_with(query_lower) {
         bonus = bonus.saturating_add(3_500);
-    } else if tokens.len() == 1
-        && matches!(tokens.first(), Some(QueryToken::Word(_)))
-        && cmd.title_tokens.iter().any(|word| word.starts_with(query_lower))
-    {
+    } else if single_word && cmd.title_tokens.iter().any(|word| word.starts_with(query_lower)) {
         bonus = bonus.saturating_add(2_200);
-    } else if query_lower.len() >= 2 && cmd.title_lower.contains(query_lower) {
+    } else if !single_word && query_lower.len() >= 2 && cmd.title_lower.contains(query_lower) {
         bonus = bonus.saturating_add(1_200);
     }
 
@@ -715,10 +716,13 @@ mod tests {
 
     #[test]
     fn altium_and_kicad_synonyms_find_canonical_catalog_commands() {
-        // trace -> track/route
+        // trace -> track/route (and mid-word "retrace" must not outrank Route Track)
         let trace = catalog_ids("trace");
         assert_eq!(trace.first().copied(), Some("pcb.add_tracks"), "trace top hits: {:?}", &trace[..5.min(trace.len())]);
         assert!(trace.contains(&"pcb.set_track_width"));
+        assert!(trace.contains(&"pcb.retrace_tracks"));
+        let retrace = catalog_ids("retrace");
+        assert_eq!(retrace.first().copied(), Some("pcb.retrace_tracks"), "retrace top hits: {:?}", &retrace[..5.min(retrace.len())]);
 
         // pour / polygon / copper pour -> zone commands
         let pour = catalog_ids("pour");

@@ -24,7 +24,7 @@ pub(crate) struct Drills {
 impl Drills {
     /// Index drilled holes unless both `hole_to_hole_nm` and `hole_to_copper_nm`
     /// are unset. Only in that case does planning skip the index and return `None`.
-    pub(in super::super) fn new(view: BoardView<'_>, query: &ClearanceQuery) -> Option<Self> {
+    pub(in crate::board::track) fn new(view: BoardView<'_>, query: &ClearanceQuery) -> Option<Self> {
         let rules = view.effective_rules().hole_spacing;
         if rules.is_empty() {
             return None;
@@ -55,7 +55,7 @@ impl Drills {
     /// Existing and previously accepted drills against a track, via land or reserved continuation
     /// on `layers`. The hole of a blind or buried via is skipped where it does not reach any of
     /// those layers; any other hole goes through the whole board.
-    pub(crate) fn check_copper(&self, query: &ClearanceQuery, pad: usize, copper: &Contour, layers: &[Uuid], at: Point) -> Option<Block> {
+    pub(in super::super) fn check_copper(&self, query: &ClearanceQuery, pad: usize, copper: &Contour, layers: &[Uuid], at: Point) -> Option<Block> {
         let limit = self.rules.hole_to_copper_nm?;
         let objects = query.objects();
         self.near(copper, limit).find_map(|hole| {
@@ -68,6 +68,12 @@ impl Drills {
             }
             copper_block(&hole.contour, copper, limit, &hole.name, at)
         })
+    }
+
+    /// The first hole whose copper spacing rule `copper`, a new shape of the source object
+    /// `object` on `layers`, would break.
+    pub(in crate::board::track) fn blocking_hole(&self, query: &ClearanceQuery, object: usize, copper: &Contour, layers: &[Uuid]) -> Option<String> {
+        self.check_copper(query, object, copper, layers, query.objects()[object].at).map(|block| block.other)
     }
 
     /// A new drill against all other holes, then source and overlay copper. Its own

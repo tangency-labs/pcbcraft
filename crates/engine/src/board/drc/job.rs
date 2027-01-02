@@ -104,29 +104,30 @@ impl Session {
         snapshot: std::sync::Arc<crate::Project>,
         fill: super::super::fill::CheckerFill,
     ) -> CheckJob {
-        let found = match snapshot.board_view(target) {
-            Some(view) => Findings::with_waivers(page, view),
-            None => Findings::new(page),
+        let source = CheckSource {
+            fill_authority: fill.authority.clone(),
+            fill_slot_stamp: fill.stamp.clone(),
+            snapshot,
+            session: self.clearance_identity.clone(),
+            opening: self.history_root_revision(),
+            revision: self.revision(),
+            target,
+            effective,
         };
-        CheckJob::start(
-            CheckSource {
-                fill_authority: fill.authority,
-                fill_slot_stamp: fill.stamp,
-                snapshot,
-                session: self.clearance_identity.clone(),
-                opening: self.history_root_revision(),
-                revision: self.revision(),
-                target,
-                effective,
-            },
-            found,
-            fill.worker,
-            fill.ready,
-        )
+        CheckJob::from_source(source, page, fill)
     }
 }
 
 impl CheckJob {
+    /// An unstarted job over exactly this source and fill.
+    fn from_source(source: CheckSource, page: Page, fill: super::super::fill::CheckerFill) -> Self {
+        let found = match source.snapshot.board_view(source.target) {
+            Some(view) => Findings::with_waivers(page, view),
+            None => Findings::new(page),
+        };
+        Self::start(source, found, fill.worker, fill.ready)
+    }
+
     fn start(
         source: CheckSource,
         found: Findings,
@@ -170,6 +171,15 @@ impl CheckJob {
 }
 
 impl CheckJob {
+    /// Check a planned board that no session holds, or the snapshot it was planned from. `fill` is
+    /// the material already calculated for that board; without it active zones count as unfilled.
+    pub(in crate::board) fn planned(source: CheckSource, fill: Option<std::sync::Arc<super::super::fill::Fill>>) -> Self {
+        let checker = super::super::fill::CheckerFill { authority: source.fill_authority.clone(), stamp: None, ready: fill, worker: None };
+        // Findings are compared one by one, so list as many as a check retains.
+        let page = Page { limit: MAX_RETAINED, ..Page::default() };
+        Self::from_source(source, page, checker)
+    }
+
     /// Build an incremental DRC job for a private immutable snapshot whose zone fill and
     /// diagnostics were already computed (never touching a live session or fill cache).
     pub(in crate::board) fn for_snapshot_with_fill(
@@ -445,6 +455,9 @@ impl CheckJob {
                             Ok(None) => super::super::fill::unavailable(view, "Copper fill changed during design check.".into()),
                             Err(message) => super::super::fill::unavailable(view, message),
                         }
+                    } else if let Some(fill) = &self.zone_fill {
+                        // Planned checks supply the fill already made for the candidate board.
+                        super::super::fill::diagnostics_for_fill(view, g, rules, fill)
                     } else {
                         // No job was captured for empty or explicitly unfilled boards.
                         super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into())

@@ -23,6 +23,7 @@ use std::{
 };
 
 mod escape;
+pub(super) use escape::Drills;
 pub use escape::ESCAPE_PADS;
 
 #[cfg(test)]

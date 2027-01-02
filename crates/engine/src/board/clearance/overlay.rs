@@ -128,6 +128,16 @@ impl Overlay<'_> {
         Ok(())
     }
 
+    /// Discard a speculative change to a source obstacle and release its overlay slot.
+    pub(in crate::board) fn restore_source(&mut self, source: usize) -> Result<(), CommandError> {
+        self.source(source)?;
+        if self.changed.contains_key(&source) {
+            self.advance()?;
+            self.changed.remove(&source);
+        }
+        Ok(())
+    }
+
     /// Replace source geometry/layers under the same identity and intended membership.
     /// Validation precedes mutation; prior replacements and removals can be replaced again.
     pub fn replace(&mut self, source: usize, contour: Contour, layers: Vec<Uuid>) -> Result<(), CommandError> {

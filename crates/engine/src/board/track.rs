@@ -39,6 +39,8 @@ pub const MOVE_TRACKS: &str = "pcb.move_tracks";
 pub const RESHAPE_TRACKS: &str = "pcb.reshape_tracks";
 /// Change the width of addressed track segments.
 pub const SET_TRACK_WIDTH: &str = "pcb.set_track_width";
+/// Reapply current width rules without moving selected centerlines.
+pub const RETRACE_TRACKS: &str = "pcb.retrace_tracks";
 /// Change the pad diameter and drill of addressed vias.
 pub const SET_VIA_SIZE: &str = "pcb.set_via_size";
 /// Set the copper layers that addressed vias run between.
@@ -56,9 +58,16 @@ use pad_contacts::PadContacts;
 pub const SET_COPPER_LOCKED: &str = "pcb.set_copper_locked";
 /// Merge addressed collinear and stacked duplicate track segments in one undo step.
 pub const MERGE_TRACKS: &str = "pcb.merge_tracks";
+/// Pull-tight gloss addressed track segments in the same homotopy class in one undo step.
+pub const GLOSS_TRACKS: &str = "pcb.gloss_tracks";
 /// Largest encoded `merge_tracks` report, checked before anything is published. It leaves
 /// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
 pub const MERGE_REPORT_MAX_BYTES: usize = 15 << 20;
+/// Largest encoded `gloss_tracks` report, checked before anything is published. It leaves
+/// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
+pub const GLOSS_REPORT_MAX_BYTES: usize = 15 << 20;
+/// Largest encoded `retrace_tracks` report, checked before anything is published.
+pub const RETRACE_REPORT_MAX_BYTES: usize = 1024 * 1024;
 /// Most dragged tracks one footprint-move result lists. `count` still reports them all and
 /// `truncated` says the list stopped here; read the board back for the rest.
 pub const MAX_REPORTED_DRAGGED_TRACKS: usize = 256;
@@ -88,9 +97,11 @@ impl DraggedTracks {
 
 mod arrays;
 pub(crate) mod chains;
+mod design_gate;
 pub mod fanout;
 mod host_fill;
 pub use fanout::{ESCAPE_PADS, FANOUT_PADS};
+pub(crate) mod gloss;
 mod locks;
 mod loops;
 mod merge;
@@ -126,6 +137,7 @@ pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
 pub mod bundle_route;
 pub use bundle_route::{ROUTE_BUNDLE, bundle_span_nm};
 pub mod replacements;
+pub(crate) mod retrace;
 pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -182,11 +194,15 @@ pub use loops::LoopRemovalReport;
 #[cfg(test)]
 pub(crate) mod capacity_tests;
 #[cfg(test)]
+mod gloss_tests;
+#[cfg(test)]
 mod lock_tests;
 #[cfg(test)]
 mod loop_tests;
 #[cfg(test)]
 mod merge_tests;
+#[cfg(test)]
+mod retrace_tests;
 
 /// The width the PCB route tool starts with, 0.25 mm.
 pub const DEFAULT_WIDTH_NM: i64 = 250_000;

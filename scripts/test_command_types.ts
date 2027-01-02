@@ -121,6 +121,19 @@ client["pcb.fence_route"]({ ...fenceCommon, tracks: undefined });
 client["pcb.fence_route"]({ ...fenceCommon, pair: undefined, positive_tracks: undefined, negative_tracks: undefined });
 // @ts-expect-error tracks and pair forms are mutually exclusive
 client["pcb.fence_route"]({ ...fenceCommon, tracks: ["track-1"], pair: waiver.board });
+const retrace = { board: waiver.board, expected_revision: 1 };
+const reviewed = {
+  "track-1": { revision: 1, old_width_nm: 200000, requested_width_nm: 300000, new_width_nm: 300000 },
+};
+client["pcb.retrace_tracks"]({ ...retrace, all_routes: true, dry_run: true });
+client["pcb.retrace_tracks"]({ ...retrace, tracks: ["track-1"], reviewed });
+client["pcb.retrace_tracks"]({ ...retrace, tracks: ["track-1"], dry_run: false, reviewed });
+// @ts-expect-error an apply needs the reviewed changes
+client["pcb.retrace_tracks"]({ ...retrace, tracks: ["track-1"] });
+// @ts-expect-error a preview takes no reviewed changes
+client["pcb.retrace_tracks"]({ ...retrace, tracks: ["track-1"], dry_run: true, reviewed });
+// @ts-expect-error all_routes can only be true
+client["pcb.retrace_tracks"]({ ...retrace, all_routes: false, dry_run: true });
 const variant = { expected_revision: 1, variant: "27b22cbc-faea-4fb3-8cd5-2fa4a5415385" };
 client["project.set_variant_overrides"]({
   ...variant,

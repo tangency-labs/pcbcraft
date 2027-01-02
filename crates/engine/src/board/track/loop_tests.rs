@@ -2723,6 +2723,48 @@ fn bounded_cooperative_yields_across_small_islands_interior_rails_and_blocked_ch
     }
 }
 
+/// Regression (F5): `pcb.add_tracks` with `remove_loops: true` is supported on boards with
+/// teardrops, removes the redundant loop, and regenerates teardrops cleanly.
+#[test]
+fn add_tracks_remove_loops_regenerates_teardrops() {
+    use crate::board::{
+        setup::LayerPurpose,
+        teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+    };
+
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let b = board(&s);
+    let outline = tests::view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [at(-20 * MM, -20 * MM), at(40 * MM, -20 * MM), at(40 * MM, 40 * MM), at(-20 * MM, 40 * MM)];
+    let outline_params = json!({"board": b, "layer": outline, "points": corners, "closed": true, "expected_revision": s.revision()});
+    s.apply(crate::ADD_DRAWING, &outline_params).unwrap();
+
+    // Place a standalone via + track with a teardrop on the board.
+    let via_pt = at(0, 20 * MM);
+    let via_params = json!({"board": b, "at": via_pt, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": s.revision()});
+    s.apply(ADD_VIA, &via_params).unwrap();
+    add(&mut s, front, 100_000, &[via_pt, at(2 * MM, 20 * MM)]);
+    let via_id = all_vias(&s)[0];
+    let stub_id = all_tracks(&s)[0];
+    let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+    let record = Record { id: Uuid::from_u128(0x7ea5), via: via_id, track: stub_id, parameters };
+    s.execute(EDIT_TEARDROPS, &json!({"board": b, "edits": {"add": [record], "remove": []}, "expected_revision": s.revision()})).unwrap();
+    assert_eq!(tests::view(&s).teardrops(), &[record]);
+
+    // Route an old detour above the pads, then re-route below with `remove_loops: true`.
+    let pads = accepted_pads(&s);
+    let (a, b_pad) = (pads[0], pads[1]);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b_pad, 6 * MM));
+    let groups_before = pad_groups_with_contacts(&s);
+
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b_pad, -4 * MM), false);
+    assert_eq!(report["changed"], true, "{report}");
+    assert_eq!(report["removed_tracks"].as_array().unwrap().len(), 3, "{report}");
+    assert_eq!(pad_groups_with_contacts(&s), groups_before);
+    assert_eq!(tests::view(&s).teardrops(), &[record]);
+}
+
 /// Build a blank two-layer board session and return `(session, front_layer, back_layer)`.
 fn blank_two_layer_board() -> (Session, Uuid, Uuid) {
     let mut s = Session::default();
