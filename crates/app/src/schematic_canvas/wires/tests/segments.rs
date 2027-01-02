@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Tool, ViewId};
 use egui::Key;
+use pcbcraft_engine::schematic::WireEndpoint;
 use std::sync::Arc;
 
 /// A plain click targets a leg in the requested pane, including initial activation.
@@ -358,4 +359,82 @@ fn corner_and_branched_endpoint_handles_survive_segment_selection_in_both_panes(
             }
         }
     }
+}
+
+/// Draw one wire on an empty sheet with its middle leg at `middle`, and return the harness with the
+/// first pane focused.
+fn stepped(from: Point, middle: i64, to: Point) -> Harness<'static, PcbApp> {
+    let mut h = split_harness(false);
+    h.state_mut().run("edit.undo", &Value::Null);
+    let revision = h.state().session.revision();
+    let bends = [Point { x_nm: middle, y_nm: from.y_nm }, Point { x_nm: middle, y_nm: to.y_nm }];
+    h.state_mut().run(DRAW_WIRE, &json!({"from":from,"to":to,"bends":bends,"expected_revision":revision}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    h
+}
+
+/// A middle leg half a step off the grid, between ends on it, lands on every grid line it is
+/// dragged to, on both sides of its start (#2288). A wire whose ends share the offset keeps it.
+#[test]
+fn a_stray_leg_lands_on_the_grid() {
+    let half = GRID_NM / 2;
+    for (offset, landed) in [(0, 0), (half, half)] {
+        for step in [-2, -1, 0, 1, 2, 3] {
+            let at = |x: i64, y: i64| Point { x_nm: x * GRID_NM + offset, y_nm: y * GRID_NM };
+            let middle = 4 * GRID_NM + half;
+            let mut h = stepped(at(-3, -4), middle, at(12, 4));
+            let wire = h.state().session.project().unwrap().wires()[0].id();
+            let press = Point { x_nm: middle, y_nm: 2 * GRID_NM };
+            let start = view(&h, 0).camera.screen(press, canvas(&h, 0));
+            h.drag_at(start);
+            h.run();
+            // Leave the start first, then come to rest on the line.
+            for x in [10, 4 + step] {
+                let end = view(&h, 0).camera.screen(Point { x_nm: x * GRID_NM + landed, y_nm: press.y_nm }, canvas(&h, 0));
+                h.hover_at(end);
+                h.run();
+            }
+            let end = view(&h, 0).camera.screen(Point { x_nm: (4 + step) * GRID_NM + landed, y_nm: press.y_nm }, canvas(&h, 0));
+            h.drop_at(end);
+            h.run();
+            assert_eq!(h.state().message, None);
+            let project = h.state().session.project().unwrap();
+            let route = project.wires().iter().find(|candidate| candidate.id() == wire).map(|wire| project.wire_path(wire)).unwrap();
+            assert_eq!(route.len(), 4, "{route:?}");
+            assert_eq!((route[1].x_nm - offset) % GRID_NM, 0, "offset {offset}, step {step}: {route:?}");
+            if offset == 0 {
+                assert_eq!(route[1].x_nm, (4 + step) * GRID_NM, "step {step}: {route:?}");
+            }
+        }
+    }
+}
+
+/// The reported case: a stray leg is dragged onto the vertical wire it ends on. They join into one
+/// run on the grid and stay one net.
+#[test]
+fn a_stray_leg_aligns_with_the_wire_it_ends_on() {
+    let middle = 9 * GRID_NM + GRID_NM / 2;
+    let mut h = stepped(grid(-4, -4), middle, grid(10, 4));
+    let WireEndpoint::Junction(joint) = h.state().session.project().unwrap().wires()[0].endpoints()[1] else { panic!("a free end") };
+    for to in [grid(10, -8), grid(10, 8)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(DRAW_WIRE, &json!({"from":WireEndpoint::Junction(joint).inspect(),"to":to,"bends":[],"expected_revision":revision}));
+        h.run();
+        assert_eq!(h.state().message, None);
+    }
+    let press = Point { x_nm: middle, y_nm: 2 * GRID_NM };
+    select_segment(&mut h, 0, press);
+    let end = slide_preview(&mut h, 0, press, grid(10, 2));
+    h.drop_at(end);
+    h.run();
+    assert_eq!(h.state().message, None);
+    let project = h.state().session.project().unwrap();
+    let routes = routes(&h);
+    assert!(routes.iter().flatten().all(|point| point.x_nm % GRID_NM == 0), "{routes:?}");
+    assert!(routes.iter().flatten().any(|point| *point == grid(10, -4)), "{routes:?}");
+    let graph = project.connectivity();
+    let nets: std::collections::BTreeSet<_> =
+        project.wires().iter().flat_map(|wire| wire.endpoints()).map(|end| graph.net_index_for_endpoint(end)).collect();
+    assert_eq!(nets.len(), 1, "{routes:?}");
 }

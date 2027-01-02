@@ -3,7 +3,7 @@ use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
     nets::Appearance,
-    schematic::{Point, SymbolPlacement, Wire, WireEndpoint, orthogonal_path},
+    schematic::{GRID_NM, Point, SymbolPlacement, Wire, WireEndpoint, orthogonal_path},
     wire::{Anchor, Reshape},
 };
 
@@ -166,7 +166,8 @@ fn same_appearance_basis(committed: &Project, preview: &Project) -> bool {
 
 /// A reshape grabbed on a wire: what moves, the model point grabbed, and the snapped
 /// pointer at the press. The grabbed point moves by the snapped pointer's travel, so a wire off
-/// the grid stays off it by the same amount, as group moves do.
+/// the grid stays off it by the same amount, as group moves do. Only a leg or corner that is off
+/// the grid while both ends of its wire are on it lands on the grid (see [`strays`]).
 #[derive(Clone, Debug)]
 pub(crate) struct ReshapeDrag {
     /// The wire used to grab the handle, including junctions shared by several routes.
@@ -179,6 +180,8 @@ pub(crate) struct ReshapeDrag {
     /// have no axis constraint, like corners and free-end handles.
     horizontal: Option<bool>,
     origin: Point,
+    /// The axes, x then y, on which the drag brings a stray leg or corner onto the grid.
+    onto_grid: [bool; 2],
     /// G/context pickup finishes on a click; pointer dragging finishes on its held release.
     pub(crate) pickup: bool,
     /// Transient suppression of contacts occupied when a detached straight piece is grabbed.
@@ -189,7 +192,8 @@ impl ReshapeDrag {
     /// Capture geometry and the departure guard only after an unambiguous handle is picked.
     fn new(project: &Project, wire: &str, edit: Reshape, grabbed: Point, horizontal: Option<bool>, origin: Point) -> Self {
         let departure = std::rc::Rc::new(RefCell::new(departure::Departure::new(project, wire, &edit)));
-        Self { wire: wire.to_owned(), edit, grabbed, marker: None, horizontal, origin, pickup: false, departure }
+        let onto_grid = strays(project, wire, &edit, grabbed, horizontal);
+        Self { wire: wire.to_owned(), edit, grabbed, marker: None, horizontal, origin, onto_grid, pickup: false, departure }
     }
 
     /// Resolve a drag destination using drawing's unambiguous pin/junction hit test for a
@@ -245,11 +249,18 @@ impl ReshapeDrag {
     }
 
     /// Where the grabbed point goes with the pointer snapped at `pointer`: moved by the snapped
-    /// travel. Connected segments move across their direction; detached pieces move in both axes.
+    /// travel, less the part of a grid step by which a stray leg or corner is off the grid.
+    /// Connected segments move across their direction; detached pieces move in both axes.
     pub(crate) fn target(&self, pointer: Point) -> Point {
-        let shift = |grabbed: i64, now: i64, then: i64| grabbed.saturating_add(now.saturating_sub(then));
-        let mut to =
-            Point { x_nm: shift(self.grabbed.x_nm, pointer.x_nm, self.origin.x_nm), y_nm: shift(self.grabbed.y_nm, pointer.y_nm, self.origin.y_nm) };
+        let shift = |grabbed: i64, now: i64, then: i64, onto_grid: bool| {
+            let offset = grabbed.saturating_sub(then);
+            now.saturating_add(if onto_grid { offset / GRID_NM * GRID_NM } else { offset })
+        };
+        let [x, y] = self.onto_grid;
+        let mut to = Point {
+            x_nm: shift(self.grabbed.x_nm, pointer.x_nm, self.origin.x_nm, x),
+            y_nm: shift(self.grabbed.y_nm, pointer.y_nm, self.origin.y_nm, y),
+        };
         match self.horizontal {
             Some(true) => to.x_nm = self.grabbed.x_nm,
             Some(false) => to.y_nm = self.grabbed.y_nm,
@@ -257,6 +268,25 @@ impl ReshapeDrag {
         }
         to
     }
+}
+
+/// The axes, x then y, on which a grabbed leg or corner is off the grid while both ends of its wire
+/// are on it, as an automatic route's middle leg is between ends an odd number of steps apart.
+/// A wire whose own ends are off the grid keeps its offset, so it stays in line with its pins. A
+/// leg strays only across its direction; free ends, junctions and detached pieces never do.
+fn strays(project: &Project, wire: &str, edit: &Reshape, grabbed: Point, horizontal: Option<bool>) -> [bool; 2] {
+    let axes = match (edit, horizontal) {
+        (Reshape::Corner { .. }, _) => [true, true],
+        (Reshape::Segment { .. }, Some(horizontal)) => [!horizontal, horizontal],
+        (Reshape::Segment { .. }, None) | (Reshape::Junction(_), _) => return [false, false],
+    };
+    let Some(wire) = project.wires().iter().find(|candidate| candidate.id() == wire) else {
+        return [false, false];
+    };
+    let ends = wire.endpoints().map(|end| project.endpoint_position(end));
+    let on_grid = |nm: i64| nm % GRID_NM == 0;
+    let stray = |along: fn(Point) -> i64| !on_grid(along(grabbed)) && ends.iter().all(|end| end.is_some_and(|end| on_grid(along(end))));
+    [axes[0] && stray(|point| point.x_nm), axes[1] && stray(|point| point.y_nm)]
 }
 
 /// A wire-end X is a handle for its owning junction. Capture the existing reshape operation,
