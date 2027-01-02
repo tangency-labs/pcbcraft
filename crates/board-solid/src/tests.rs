@@ -802,6 +802,88 @@ fn component_pose_composes_in_the_documented_order() {
     assert_eq!(quarter.translation_nm, [5_000_000, -2_000_000, 0]);
 }
 
+/// Every built-in header stands on its board face with one pin through each drill, and the built-in
+/// LED has its cathode terminal on pad 1, on either side and after a turn. Sizes are those of the
+/// cited drawings, not read back from the model records.
+#[test]
+fn built_in_header_and_led_bodies_sit_on_their_pads() {
+    use pcbcraft_engine::{library::parts::Reference, library::sources::part_digest, part_instances::PLACE_PART};
+    if no_kernel() {
+        return;
+    }
+    const THICKNESS: i64 = 1_600_000;
+    for (id, package, [width, depth]) in [
+        ("pin-header-1x02-254", "1x02", [5_080_000, 2_540_000]),
+        ("pin-header-1x03-254", "1x03", [2_540_000, 7_620_000]),
+        ("pin-header-1x04-254", "1x04", [2_540_000, 10_160_000]),
+        ("pin-header-1x06-254", "1x06", [2_540_000, 15_240_000]),
+        ("pin-header-1x08-254", "1x08", [2_540_000, 20_320_000]),
+        ("pin-header-2x03-254", "2x03", [5_080_000, 7_620_000]),
+        ("smd-led-0402", "0402", [1_000_000, 500_000]),
+    ] {
+        let mut session = board(Some(THICKNESS));
+        let digest =
+            part_digest(session.libraries().resolve_part(&Reference { library: "basic-components".into(), id: id.into(), revision: 1 }).unwrap());
+        apply(
+            &mut session,
+            PLACE_PART,
+            json!({"library":"basic-components","definition":id,"definition_revision":1,"package":package,"definition_digest":digest,"x_nm":0,"y_nm":0}),
+        );
+        let component = session.project().unwrap().components().last().unwrap().id();
+        let at = Point { x_nm: 20_000_000, y_nm: 15_000_000 };
+        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+        let footprint = view(&session).footprints().next().unwrap().id;
+        let models = session.project().unwrap().placed_models();
+        assert_eq!(models.len(), 1, "{id} has one model");
+        let read = read_step(&models[0].read(session.libraries()).unwrap()).unwrap();
+        assert!(read.refused.is_empty(), "{id}: {:?}", read.refused);
+        let bodies = read.placed_bodies().unwrap();
+
+        for (rotation, side) in [(0, "front"), (90, "front"), (0, "back"), (270, "back")] {
+            apply(
+                &mut session,
+                SET_FOOTPRINT_TRANSFORM,
+                json!({"footprint":footprint,"x_nm":at.x_nm,"y_nm":at.y_nm,"rotation":rotation,"side":side}),
+            );
+            let bottom = side == "back";
+            let pose = component_pose(at, rotation, bottom, THICKNESS, &Transform::IDENTITY);
+            let boxes: Vec<_> = bodies.iter().map(|body| (body.name(), body.transformed(&pose).unwrap().bounding_box().unwrap())).collect();
+            // Heights above the face the part sits on, whichever way that face points.
+            let heights = |b: &BoundingBox| if bottom { [-THICKNESS - b.max_nm[2], -THICKNESS - b.min_nm[2]] } else { [b.min_nm[2], b.max_nm[2]] };
+            let near = |actual: [i64; 2], expected: [i64; 2]| actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 10);
+            let check = |name: &str, b: &BoundingBox, center: [i64; 2], size: [i64; 2], height: [i64; 2]| {
+                let context = format!("{id} {name}, {rotation}° {side}: {b:?}");
+                assert!(near([0, 1].map(|axis| (b.min_nm[axis] + b.max_nm[axis]) / 2), center), "{context}");
+                assert!(near([0, 1].map(|axis| b.max_nm[axis] - b.min_nm[axis]), size), "{context}");
+                assert!(near(heights(b), height), "{context}");
+            };
+            let turned = |size: [i64; 2]| if rotation % 180 == 0 { size } else { [size[1], size[0]] };
+            let pads = view(&session).footprints().next().unwrap().pads;
+            let pad = |index: usize| board1_xy(pads[index].center);
+            if id == "smd-led-0402" {
+                let all = boxes.iter().map(|(_, b)| *b).reduce(|a, b| a.union(&b)).unwrap();
+                check("outline", &all, board1_xy(at), turned([width, depth]), [0, 200_000]);
+                // Each 0.2 mm terminal is the outer end of the body, 0.05 mm inside its pad's centre.
+                for (index, name) in ["Cathode", "Anode"].into_iter().enumerate() {
+                    let (_, terminal) = boxes.iter().find(|(body, _)| *body == name).unwrap();
+                    let [pad, middle] = [pad(index), board1_xy(at)];
+                    let center = [0, 1].map(|axis| pad[axis] + (middle[axis] - pad[axis]).signum() * 50_000);
+                    check(name, terminal, center, turned([200_000, 500_000]), [0, 80_000]);
+                }
+                continue;
+            }
+            let (insulator, pins) = boxes.split_first().unwrap();
+            check("insulator", &insulator.1, board1_xy(at), turned([width, depth]), [0, 2_540_000]);
+            assert_eq!(pins.len(), pads.len() * 2, "{id} has one pin for each pad");
+            for (index, pin) in pins.chunks(2).enumerate() {
+                assert_eq!(pads[index].drill_nm, Some(1_000_000));
+                check("tail", &pin[0].1, pad(index), [640_000; 2], [-3_000_000, 0]);
+                check("post", &pin[1].1, pad(index), [640_000; 2], [2_540_000, 8_640_000]);
+            }
+        }
+    }
+}
+
 /// Display preserves the round void on both caps and in the artwork clipping region.
 #[test]
 fn circular_cutout_is_displayed_but_not_exported_as_a_faceted_solid() {

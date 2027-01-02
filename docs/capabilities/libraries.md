@@ -8,6 +8,8 @@
   global-terminal roles and editable instance defaults.
 - 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
 - 22 original SMD and plated-header footprint definitions.
+- 15 complete generic parts with original STEP bodies: 0402 to 1206 chip resistors and capacitors,
+  an 0402 LED and six 2.54 mm pin headers.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with
   canonical units and compatibility findings, and complete pinned dependencies survive offline
