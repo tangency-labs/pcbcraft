@@ -5633,6 +5633,72 @@ fn a_short_straight_between_corner_arcs_goes_under_the_new_route() {
     }
 }
 
+/// A re-route takes along the old track's short end pieces inside a pad or a via that stays, so
+/// no old copper is left under the new route. A locked piece stays, and so does the end piece
+/// of another track on the same pad.
+#[test]
+fn a_reroute_leaves_no_old_end_piece_inside_a_pad_or_via() {
+    // `jogged` is whether the old path itself has end pieces, or runs straight from the pad's center.
+    for (jogged, locked, other) in [(true, false, false), (true, true, false), (true, false, true), (false, false, true)] {
+        let mut s = tests::routed_fixture();
+        let layers = tests::copper_layers(&s);
+        let front = layers[0];
+        let pads = accepted_pads(&s);
+        let (a, b, step) = (pads[0], pads[1], 60_000);
+        // The old path leaves the first pad's centre by two short pieces before its first leg.
+        let mut path = detour(a, b, 6 * MM);
+        if jogged {
+            path.splice(1..1, [at(a.x_nm + step, a.y_nm), at(a.x_nm + step, a.y_nm + step)]);
+            path[3].x_nm = a.x_nm + step;
+        }
+        add(&mut s, front, DEFAULT_WIDTH_NM, &path);
+        let old = all_tracks(&s);
+        let inner = tests::view(&s).tracks().iter().find(|track| track.start == path[0] && track.end == path[1]).unwrap().id;
+        if locked {
+            let params = json!({"board":board(&s),"tracks":[inner],"locked":true,"expected_revision":s.revision()});
+            s.apply(SET_COPPER_LOCKED, &params).unwrap();
+        }
+        if other {
+            add(&mut s, front, DEFAULT_WIDTH_NM, &[a, at(a.x_nm - step, a.y_nm), at(a.x_nm - step - 3 * MM, a.y_nm + 3 * MM)]);
+        }
+        let spare: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !old.contains(id)).collect();
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+        let left: Vec<Uuid> = old.iter().copied().filter(|id| all_tracks(&s).contains(id)).collect();
+        assert_eq!(left, if locked { vec![inner] } else { Vec::new() }, "jogged {jogged}, locked {locked}, other {other}: {report}");
+        assert!(spare.iter().all(|id| all_tracks(&s).contains(id)), "jogged {jogged}: the other track on the pad is untouched: {report}");
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+
+    // The same on a via that another layer's track still uses.
+    let (mut s, front, back) = blank_two_layer_board();
+    let (via, step) = (at(0, 0), 60_000);
+    add(&mut s, back, DEFAULT_WIDTH_NM, &[at(-5 * MM, 0), via]);
+    s.apply(ADD_VIA, &json!({"board": board(&s), "at": via, "expected_revision": s.revision()})).unwrap();
+    let kept = all_tracks(&s);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[via, at(step, 0), at(step, 3 * MM), at(8 * MM, 3 * MM)]);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &[via, at(0, -3 * MM), at(8 * MM, -3 * MM), at(8 * MM, 3 * MM)], false);
+    assert_eq!(ids(&report, "removed_tracks").len(), 3, "{report}");
+    assert_eq!(all_tracks(&s).len(), 4, "the back track and the new route remain");
+    assert!(all_tracks(&s).contains(&kept[0]));
+    assert_eq!(all_vias(&s).len(), 1);
+
+    // A locked stub that ends where the old track's end piece does keeps that piece.
+    let (mut s, front, back) = blank_two_layer_board();
+    add(&mut s, back, DEFAULT_WIDTH_NM, &[at(-5 * MM, 0), via]);
+    s.apply(ADD_VIA, &json!({"board": board(&s), "at": via, "expected_revision": s.revision()})).unwrap();
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[via, at(step, 0), at(step, 3 * MM), at(8 * MM, 3 * MM)]);
+    let piece = tests::view(&s).tracks().iter().find(|track| track.start == via && track.end == at(step, 0)).unwrap().id;
+    let before = all_tracks(&s);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(step, 0), at(2 * step, 0)]);
+    let locked: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before.contains(id)).collect();
+    s.apply(SET_COPPER_LOCKED, &json!({"board":board(&s),"tracks":locked,"locked":true,"expected_revision":s.revision()})).unwrap();
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &[via, at(0, -3 * MM), at(8 * MM, -3 * MM), at(8 * MM, 3 * MM)], false);
+    assert_eq!(ids(&report, "removed_tracks").len(), 2, "the two outer legs go: {report}");
+    assert!(all_tracks(&s).contains(&piece) && all_tracks(&s).contains(&locked[0]), "{report}");
+}
+
 /// An arc wider than the new route keeps its path and is reported with it.
 #[test]
 fn a_wider_path_with_arcs_is_kept_and_reported() {
