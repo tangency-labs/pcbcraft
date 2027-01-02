@@ -46908,6 +46908,12 @@
           "middle_drag_zoom": {
             "type": "boolean"
           },
+          "pan_reverse_x": {
+            "type": "boolean"
+          },
+          "pan_reverse_y": {
+            "type": "boolean"
+          },
           "panel_placement": {
             "enum": [
               "window_edges",

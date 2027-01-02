@@ -366,6 +366,8 @@ export interface CommandSignatures {
     "grid_opacity_percent"?: number;
     "keep_wires_on_delete"?: boolean;
     "middle_drag_zoom"?: boolean;
+    "pan_reverse_x"?: boolean;
+    "pan_reverse_y"?: boolean;
     "panel_placement"?: ("window_edges" | "focused_pane");
     "panel_style"?: ("floating" | "compact");
     "placement_filter"?: {

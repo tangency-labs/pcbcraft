@@ -66,6 +66,10 @@ pub struct Navigation {
     /// Right-button drag pans the canvas instead of starting a selection box. A right-click
     /// without a drag still opens the canvas menu and cancels an active tool.
     pub right_drag_pan: bool,
+    /// Reverses horizontal panning, independently of `pan_reverse_y`.
+    pub pan_reverse_x: bool,
+    /// Reverses vertical panning, independently of `pan_reverse_x`.
+    pub pan_reverse_y: bool,
 }
 
 impl Default for Navigation {
@@ -77,6 +81,8 @@ impl Default for Navigation {
             zoom_around: ZoomAround::Pointer,
             middle_drag_zoom: false,
             right_drag_pan: false,
+            pan_reverse_x: false,
+            pan_reverse_y: false,
         }
     }
 }
@@ -85,6 +91,12 @@ impl Navigation {
     /// The wheel zoom speed as a multiplier.
     pub fn zoom_speed(self) -> f32 {
         f32::from(self.zoom_speed_percent) / 100.0
+    }
+
+    /// The per-axis pan direction, `1.0` or `-1.0`, to multiply a pan delta by.
+    pub fn pan_signs(self) -> egui::Vec2 {
+        let sign = |reversed: bool| if reversed { -1.0 } else { 1.0 };
+        egui::vec2(sign(self.pan_reverse_x), sign(self.pan_reverse_y))
     }
 }
 
@@ -2196,6 +2208,15 @@ fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
         if navigation.scroll == ScrollAction::Pan {
             settings::hint(ui, "Hold Ctrl and scroll to zoom. Pinch zooms on a trackpad.");
         }
+        settings::row_with_keywords(ui, "Horizontal pan", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
+            let response = settings::checkbox(ui, "Reversed", "Reverse horizontal pan direction", &mut navigation.pan_reverse_x);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:pan_reverse_x");
+        });
+        settings::row_with_keywords(ui, "Vertical pan", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
+            let response = settings::checkbox(ui, "Reversed", "Reverse vertical pan direction", &mut navigation.pan_reverse_y);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:pan_reverse_y");
+        });
+        settings::hint(ui, "Applies to scrolling that pans. On macOS the system's natural scrolling setting is applied first.");
         settings::row(ui, "Zoom direction", |ui| {
             settings::segmented(ui, &mut navigation.reverse_zoom, &[(false, "Normal"), (true, "Reversed")]);
         });
@@ -2531,6 +2552,20 @@ mod tests {
         assert_eq!(kept.navigation.reverse_zoom, Preferences::default().navigation.reverse_zoom);
     }
 
+    /// A pan reversal changed outside the window survives Cancel, while a window edit to
+    /// zoom speed beside it in the same Navigation group still goes back.
+    #[test]
+    fn cancel_adopts_a_pan_reversal_changed_outside_the_window() {
+        let mut kept = Preferences::default();
+        let mut seen = kept.clone();
+        seen.navigation.zoom_speed_percent += 10;
+        let mut now = seen.clone();
+        now.navigation.pan_reverse_x = !kept.navigation.pan_reverse_x;
+        adopt_outside_changes(&mut kept, &seen, &now);
+        assert_eq!(kept.navigation.pan_reverse_x, now.navigation.pan_reverse_x);
+        assert_eq!(kept.navigation.zoom_speed_percent, Preferences::default().navigation.zoom_speed_percent);
+    }
+
     use super::*;
 
     /// Older settings keep their grid defaults. Enabling one legacy opacity-zero grid leaves
@@ -2570,6 +2605,8 @@ mod tests {
                 zoom_around: ZoomAround::Center,
                 middle_drag_zoom: true,
                 right_drag_pan: true,
+                pan_reverse_x: true,
+                pan_reverse_y: true,
             },
             grid_opacity_percent: 35,
             schematic_grid_visible: false,
@@ -2781,6 +2818,35 @@ mod tests {
             let parsed = Preferences::parse(&format!("{{\"board_grid_nm\":{bad},\"grid_opacity_percent\":40}}"));
             assert_eq!(parsed, Preferences::default(), "{bad}");
         }
+    }
+
+    // Settings saved before pan reversal existed keep today's unreversed panning direction.
+    #[test]
+    fn navigation_saved_before_pan_reversal_keeps_today_s_direction() {
+        let older = Preferences::parse(r#"{"navigation":{"scroll":"Pan","reverse_zoom":true}}"#).navigation;
+        assert_eq!((older.scroll, older.reverse_zoom), (ScrollAction::Pan, true));
+        assert!(!older.pan_reverse_x && !older.pan_reverse_y);
+        assert_eq!(Navigation::default().pan_signs(), egui::vec2(1.0, 1.0));
+    }
+
+    /// Every row label on the Navigation page fits `settings::row_with_keywords`'s fixed label
+    /// column at the default label font, so a future long label fails here instead of silently
+    /// truncating with an ellipsis.
+    #[test]
+    fn navigation_row_labels_fit_the_settings_label_column() {
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let labels =
+            ["Scrolling", "Horizontal pan", "Vertical pan", "Zoom direction", "Zoom speed", "Zoom around", "Middle-button drag", "Right-button drag"];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let t = pcbcraft_chrome::Tokens::get();
+            let column = t.form_label_width * 2.0 + t.space_8;
+            for label in labels {
+                let width = ui.painter().layout_no_wrap(label.into(), egui::FontId::proportional(t.font_label), t.text).size().x;
+                assert!(width <= column, "{label:?} is {width} wide, wider than the {column}-wide label column");
+            }
+        });
+        output.textures_delta.clear();
     }
 
     /// Unoffered u8 intervals reset only that setting; unreadable types reset the whole file.

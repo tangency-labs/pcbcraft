@@ -1274,9 +1274,11 @@ struct Wheel {
 }
 
 /// Normalize mouse-wheel units and pinch gestures, then apply the navigation settings.
-/// Speed and direction change wheel zoom only; a pinch follows the fingers.
+/// Speed and direction change wheel zoom only; `pan_reverse_x`/`pan_reverse_y` change pan only;
+/// a pinch follows the fingers.
 fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Wheel {
     let direction = if navigation.reverse_zoom { -1.0 } else { 1.0 };
+    let pan_signs = navigation.pan_signs();
     let mut out = Wheel::default();
     for event in events {
         match event {
@@ -1287,7 +1289,7 @@ fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Whee
                     MouseWheelUnit::Page => viewport_height,
                 };
                 if navigation.scroll == ScrollAction::Pan && !modifiers.command {
-                    out.pan += *delta * scale;
+                    out.pan += *delta * scale * pan_signs;
                 } else {
                     out.zoom += (delta.y * scale * 0.004 * navigation.zoom_speed()).clamp(-1.5, 1.5) * direction;
                 }
@@ -1818,6 +1820,19 @@ mod tests {
         }
     }
 
+    /// A point-unit scroll of unknown source with its own delta on each axis, holding the
+    /// command modifier when `command` is set.
+    fn scroll_xy(x: f32, y: f32, command: bool) -> Event {
+        let modifiers = if command { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
+        Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: MouseWheelUnit::Point,
+            delta: vec2(x, y),
+            modifiers,
+            phase: egui::TouchPhase::Move,
+        }
+    }
+
     #[test]
     fn default_navigation_zooms_with_the_wheel() {
         let input = wheel(&[scroll(50.0, false)], 500.0, Navigation::default());
@@ -1844,6 +1859,30 @@ mod tests {
         assert_eq!((moved.zoom, moved.pan), (0.0, vec2(0.0, -30.0)));
         assert!(wheel(&[scroll(30.0, true)], 500.0, pan).zoom > 0.0);
     }
+
+    // Each axis has its own reversal switch, so a user can flip horizontal panning without
+    // also flipping vertical.
+    #[test]
+    fn each_pan_axis_reverses_on_its_own() {
+        let pan = Navigation { scroll: ScrollAction::Pan, ..Navigation::default() };
+        let diagonal = [scroll_xy(20.0, -30.0, false)];
+        assert_eq!(wheel(&diagonal, 500.0, pan).pan, vec2(20.0, -30.0));
+        let x = Navigation { pan_reverse_x: true, ..pan };
+        assert_eq!(wheel(&diagonal, 500.0, x).pan, vec2(-20.0, -30.0));
+        let y = Navigation { pan_reverse_y: true, ..pan };
+        assert_eq!(wheel(&diagonal, 500.0, y).pan, vec2(20.0, 30.0));
+    }
+
+    // Pan reversal is a separate setting from wheel zoom and pinch, which must stay unaffected.
+    #[test]
+    fn pan_reversal_leaves_zoom_and_pinch_alone() {
+        let both = Navigation { scroll: ScrollAction::Pan, pan_reverse_x: true, pan_reverse_y: true, ..Navigation::default() };
+        let plain = Navigation { scroll: ScrollAction::Pan, ..Navigation::default() };
+        assert_eq!(wheel(&[scroll(30.0, true)], 500.0, both).zoom, wheel(&[scroll(30.0, true)], 500.0, plain).zoom);
+        let pinch = [Event::Zoom(1.5)];
+        assert_eq!(wheel(&pinch, 500.0, both).pinch, wheel(&pinch, 500.0, plain).pinch);
+    }
+
     /// Newly displayed panels can settle over several passes. Center once against stable
     /// geometry, while a subsequent explicit camera move cancels the deferred request.
     #[test]
