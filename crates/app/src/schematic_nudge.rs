@@ -2,9 +2,14 @@
 //! press, as if the pointer had moved; an idle selection moves through `schematic.move_items`,
 //! the command a group move commits, with one undo step per held key (#2135, after the board's
 //! nudges in `board_nudge`).
-use crate::{PcbApp, editor_view::ViewInput};
-use egui::{Event, Key, Modifiers, Ui};
-use pcbcraft_engine::{MOVE_ITEMS, board::movement::NudgeBurst, schematic::Point, selection::Selection};
+use crate::{PcbApp, editor_view::ViewInput, keymap, schematic_canvas::Tool};
+use egui::{Event, Key, Modifiers, Rect, Ui};
+use pcbcraft_engine::{
+    MOVE_ITEMS,
+    board::movement::NudgeBurst,
+    schematic::{GRID_NM, Point},
+    selection::Selection,
+};
 use serde_json::json;
 
 /// Only successive repeat events for the captured arrow, view input and selection join the
@@ -33,16 +38,25 @@ fn has_arrows(ui: &Ui) -> bool {
 }
 
 impl PcbApp {
-    /// Apply arrow presses on the active schematic canvas while it has the pointer and no widget
+    /// Whether an item may be picked up later in this frame: no tool holds one yet, and Move was
+    /// requested or a Move or Grab key still waits for the canvas. Arrows of this frame then
+    /// belong to that pickup, not to the idle selection.
+    pub(super) fn schematic_pickup_pending(&self, ui: &Ui) -> bool {
+        let schematic = &self.views.active.schematic;
+        matches!(schematic.tool, None | Some(Tool::Wire { start: None, .. }))
+            && (schematic.move_requested
+                || ui.input(|input| [keymap::SCHEMATIC_MOVE, keymap::SCHEMATIC_GRAB].iter().any(|id| self.keymap.matches(id, input))))
+    }
+
+    /// Apply arrow presses on the active schematic canvas, drawn in `rect`, while it has the pointer and no widget
     /// wants keyboard input. A move or drag in progress (see `Tool::nudge`) takes every press,
     /// repeats included, and keeps the travel until a click places it or Escape cancels it.
     /// Without a tool, the selection moves through `schematic.move_items` with its contacts kept,
     /// as Grab keeps them; a refusal shows its reason (offering the net-join review M offers)
     /// and ends the burst. Successive repeats of the held key extend one undo step. Other tools,
-    /// a paste or duplicate preview, a selected wire segment, an empty selection and a clicked
-    /// sheet, hierarchical label or sheet pin leave the arrows alone. Releases always pass through.
-    pub(super) fn schematic_nudge(&mut self, ui: &Ui, input_enabled: bool) {
-        let rect = ui.available_rect_before_wrap();
+    /// a paste or duplicate preview, a selected wire segment and an empty selection leave the arrows
+    /// alone. Releases always pass through.
+    pub(super) fn schematic_nudge(&mut self, ui: &Ui, rect: Rect, input_enabled: bool) {
         let eligible = input_enabled
             && ui.rect_contains_pointer(rect)
             && !ui.ctx().egui_wants_keyboard_input()
@@ -88,15 +102,23 @@ impl PcbApp {
 
     /// Nudge the idle selection for this frame's arrow events, as `schematic_nudge` describes.
     /// A press while a mouse button is down, or with a selection the category filters only
-    /// partly allow, does nothing, as M declines then.
+    /// partly allow, does nothing, as M declines then. A clicked sheet symbol, hierarchical label or
+    /// sheet pin moves as it does in a group: a sheet takes its pins along, and a pin slides along
+    /// the outline of its sheet, by whole drawing units also when the snap spacing is finer. Whatever
+    /// is selected with such a pin takes the same steps.
     fn idle_schematic_nudge(&mut self, ui: &Ui, grid: i64) {
         let view = &self.views.active;
         let items = if view.schematic.selected_leg.is_some() || ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             None
         } else {
-            Some(view.schematic.selection.clone()).filter(|items| !items.is_empty())
+            let clicked = view.schematic.selected_hierarchy.map(|(kind, id)| kind.selection(id));
+            Some(clicked.unwrap_or_else(|| view.schematic.selection.clone())).filter(|items| !items.is_empty())
         };
         let snapshot = view.snapshot(&self.session);
+        // A pin without its sheet takes whole drawing units only, so everything selected with it does
+        // too; otherwise each press would move the pin and the rest by different distances.
+        let slides = items.as_ref().zip(snapshot.as_deref()).is_some_and(|(items, project)| !items.loose_sheet_pins(project).is_empty());
+        let grid = if slides { grid.max(1).saturating_add(GRID_NM - 1) / GRID_NM * GRID_NM } else { grid };
         let allowed = items.filter(|items| {
             let mut kept = items.clone();
             view.filters.retain(&mut kept, snapshot.as_deref());

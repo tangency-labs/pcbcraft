@@ -134,7 +134,7 @@ impl Selection {
 
     /// Selected sheet pins whose sheet symbol is not selected, by child label ID: the pins that
     /// move along their outline on their own. Pins of selected sheet symbols move with them.
-    pub(crate) fn loose_sheet_pins(&self, project: &Project) -> BTreeSet<u64> {
+    pub fn loose_sheet_pins(&self, project: &Project) -> BTreeSet<u64> {
         if self.sheet_pins.is_empty() {
             return BTreeSet::new();
         }
@@ -466,7 +466,8 @@ impl Selection {
             }
             next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         }
-        self.place_sheet_pins(project, &mut next, |point| translated(point, delta), "Moving")?;
+        let target = |block: &crate::hierarchy::SheetSymbol, from| Ok(project.shifted_sheet_pin_target(block, from, translated(from, delta)?));
+        self.place_sheet_pins(project, &mut next, target, "Moving")?;
         for label in Arc::make_mut(&mut next.sheet_mut().net_labels) {
             if self.net_labels.contains(&label.object_id()) {
                 label.at = translated(label.at, delta)?;
@@ -538,11 +539,7 @@ impl Selection {
         if delta == (Point { x_nm: 0, y_nm: 0 }) {
             return Ok(project.clone());
         }
-        let base = if disconnect {
-            project.detached_selection(self, &self.resting_sheet_pins(project, |at| translated(at, delta)), revision)?
-        } else {
-            project.clone()
-        };
+        let base = if disconnect { project.detached_selection(self, &self.resting_sheet_pins(project, delta), revision)? } else { project.clone() };
         let moved = self.moved(&base, delta)?;
         // Labels that only touch the moved pins come along, before wires settle around fixed ones.
         let moved = if disconnect { moved } else { moved.carried_labels(&base)? }.kept_anchor_routes(&base)?;
@@ -566,17 +563,18 @@ impl Selection {
         Ok(next)
     }
 
-    /// Loose selected sheet pins that `map` leaves where they are, by child label ID, because the
-    /// outline point nearest their image is the one they already hold
-    /// ([`Self::place_sheet_pins`]). A pin whose image or target is invalid is left out; placing
+    /// Loose selected sheet pins that a move by `delta` leaves where they are, by child label ID, because the
+    /// outline point nearest their translated position is the one they already hold
+    /// ([`Project::shifted_sheet_pin_target`]). A pin whose image or target is invalid is left out; placing
     /// it reports the error.
-    fn resting_sheet_pins(&self, project: &Project, map: impl Fn(Point) -> Result<Point, CommandError>) -> BTreeSet<u64> {
+    fn resting_sheet_pins(&self, project: &Project, delta: Point) -> BTreeSet<u64> {
         let loose = self.loose_sheet_pins(project);
         let mut resting = BTreeSet::new();
         if !loose.is_empty() {
             for block in project.sheet_symbols() {
                 let pins = project.sheet_pins(block).filter(|pin| loose.contains(&pin.label.id));
-                let rests = pins.filter(|pin| map(pin.at).ok().and_then(|to| project.sheet_pin_target(block, to)) == Some(pin.at));
+                let target = |from| translated(from, delta).ok().and_then(|to| project.shifted_sheet_pin_target(block, from, to));
+                let rests = pins.filter(|pin| target(pin.at) == Some(pin.at));
                 resting.extend(rests.map(|pin| pin.label.id));
             }
         }
@@ -593,21 +591,21 @@ impl Selection {
             .map(|label| (WireEndpoint::Label(label.id), label.name.as_str(), label.at))
     }
 
-    /// Move each loose selected sheet pin (one whose sheet symbol is not selected) to the grid
-    /// point on its outline nearest the image of its position under `map` (a translation,
-    /// rotation or reflection of the group), as a direct pin drag places it
-    /// ([`Project::sheet_pin_target`]): it slides along its edge, or jumps to another edge when
-    /// that edge is nearer, and never lands on a corner. A pin moved straight away from its sheet
+    /// Move each loose selected sheet pin (one whose sheet symbol is not selected) to the point
+    /// `target` gives for its sheet symbol and position: the point on the outline nearest its
+    /// image under the translation ([`Project::shifted_sheet_pin_target`]), rotation or
+    /// reflection ([`Project::sheet_pin_target`]) of the group. It slides along its edge, or jumps
+    /// to another edge when that edge is nearer, and never lands on a corner. A pin moved straight away from its sheet
     /// therefore stays where it is. Attached wires keep the pin's endpoint and follow it. As in
     /// Move Sheet Pin, the pin becomes an explicit parent pin, and a sheet symbol whose size the
     /// moved pins would change keeps its old size so no other pin moves. Two pins of one symbol
     /// landing on one point refuse the edit; `verb` (such as "Moving") starts that refusal. A
-    /// failing `map` refuses it too. `project` is the source of the pins; only `next` changes.
+    /// failing or empty `target` refuses it too. `project` is the source of the pins; only `next` changes.
     fn place_sheet_pins(
         &self,
         project: &Project,
         next: &mut Project,
-        map: impl Fn(Point) -> Result<Point, CommandError>,
+        target: impl Fn(&crate::hierarchy::SheetSymbol, Point) -> Result<Option<Point>, CommandError>,
         verb: &str,
     ) -> Result<(), CommandError> {
         let loose = self.loose_sheet_pins(project);
@@ -621,7 +619,7 @@ impl Selection {
             for pin in project.sheet_pins(block) {
                 let mut at = pin.at;
                 if loose.contains(&pin.label.id) {
-                    let target = project.sheet_pin_target(block, map(pin.at)?).ok_or_else(|| {
+                    let target = target(block, pin.at)?.ok_or_else(|| {
                         CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into())
                     })?;
                     if target != pin.at {

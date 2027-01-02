@@ -3140,9 +3140,13 @@ impl PcbApp {
         if !input_enabled && matches!(self.views.active.schematic.tool, Some(Tool::BoxSelect { .. })) {
             self.views.active.schematic.tool = None;
         }
+        // With a pickup key in the same frame, the arrow waits for the pickup and shifts that.
+        let picking_up = self.schematic_pickup_pending(ui);
+        let mut canvas_rect = egui::Rect::NOTHING;
         let click = ui
             .push_id(self.views.active.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
+                    canvas_rect = ui.available_rect_before_wrap();
                     if snapshot.as_deref().is_some()
                         && let Some(point) = pointer_on_canvas(ui, &self.views.active.camera)
                     {
@@ -3150,11 +3154,9 @@ impl PcbApp {
                     }
                     // Arrow travel reaches a move in progress before the canvas reads its tool.
                     // An idle nudge edits the project, so this frame draws and reads the result.
-                    // With M in the same frame, the arrow waits for the pickup below and shifts that.
-                    let picking_up = self.views.active.schematic.move_requested && self.views.active.schematic.tool.is_none();
                     let revision = self.session.revision();
                     if !picking_up {
-                        self.schematic_nudge(ui, input_enabled);
+                        self.schematic_nudge(ui, canvas_rect, input_enabled);
                     }
                     if self.session.revision() != revision {
                         snapshot = self.views.active.snapshot(&self.session);
@@ -3320,7 +3322,7 @@ impl PcbApp {
                         }
                     }
                     if picking_up && self.views.active.schematic.tool.is_some() {
-                        self.schematic_nudge(ui, input_enabled);
+                        self.schematic_nudge(ui, canvas_rect, input_enabled);
                     }
                     if let Some(project) = snapshot.as_deref() {
                         if self.schematic_clipboard_canvas(ui, project, &label, input_enabled) {
@@ -3414,6 +3416,11 @@ impl PcbApp {
             }
             // Selection can change after the other pane was painted, without a document edit.
             self.repaint_editors(ui.ctx());
+            // The canvas itself picks up for G and for M over a label or sheet; arrows the
+            // preview above did not take shift that pickup.
+            if picking_up && self.views.active.schematic.tool.is_some() {
+                self.schematic_nudge(ui, canvas_rect, input_enabled);
+            }
         }
     }
 

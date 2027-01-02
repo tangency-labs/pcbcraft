@@ -153,8 +153,10 @@ fn arrows_in_a_focused_text_field_move_nothing() {
     let origin = first_symbol(&h);
     let symbol = h.state().session.project().unwrap().symbols()[0].id();
     h.state_mut().select(Selection::one_symbol(symbol));
-    h.state_mut().parts.open = true;
+    let ctx = h.ctx.clone();
+    h.state_mut().parts.set_compact(&ctx, true);
     h.run();
+    assert!(!h.state().parts.is_modal(), "the compact chooser leaves the canvas enabled");
     h.get_by_label("Search parts").focus();
     h.run();
     hover_canvas(&mut h);
@@ -166,6 +168,13 @@ fn arrows_in_a_focused_text_field_move_nothing() {
     assert_eq!(h.state().session.revision(), revision, "a focused text field keeps the arrows");
     assert_eq!(first_symbol(&h), origin);
     assert_eq!(h.state().message, None);
+    let focused = h.ctx.memory(|memory| memory.focused()).unwrap();
+    h.ctx.memory_mut(|memory| memory.surrender_focus(focused));
+    h.run();
+    h.key_press(Key::ArrowRight);
+    h.run();
+    let step = h.state().views.active.camera.snap_nm();
+    assert_eq!(first_symbol(&h), shifted(origin, step, 0), "without the focus the same arrow moves the selection");
 }
 
 /// During M, Left shifts the picked-up symbol one grid step; the pointer can still move it,
@@ -231,6 +240,72 @@ fn an_arrow_in_the_frame_of_m_shifts_the_pickup() {
                 assert_eq!(first_symbol(&h), shifted(under_pointer, step, 0), "the arrow shifted the symbol from the pointer");
             }
         }
+    }
+}
+
+/// Press `key` and Right in one frame.
+fn press_with_right(h: &mut Harness<'_, PcbApp>, key: Key) {
+    for (key, pressed) in [(key, true), (Key::ArrowRight, true), (key, false), (Key::ArrowRight, false)] {
+        h.input_mut().events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    }
+    h.run();
+}
+
+/// G and an arrow in one frame shift the picked-up symbol or group, so Escape leaves the project
+/// as it was and Enter places it one step on.
+#[test]
+fn an_arrow_in_the_frame_of_g_shifts_the_pickup() {
+    for group in [false, true] {
+        let mut h = wired_editor();
+        let step = h.state().views.active.camera.snap_nm();
+        let origin = first_symbol(&h);
+        if group {
+            h.state_mut().select_all_schematic();
+        } else {
+            let symbol = h.state().session.project().unwrap().symbols()[0].id();
+            h.state_mut().select(Selection::one_symbol(symbol));
+        }
+        h.hover_at(screen(&h, origin));
+        h.run();
+        let revision = h.state().session.revision();
+        for cancel in [true, false] {
+            press_with_right(&mut h, Key::G);
+            assert!(h.state().views.active.schematic.tool.is_some(), "group {group}");
+            assert_eq!((h.state().session.revision(), first_symbol(&h)), (revision, origin), "group {group}: only the preview moves");
+            h.key_press(if cancel { Key::Escape } else { Key::Enter });
+            h.run();
+            assert_eq!(h.state().message, None, "group {group}");
+            let expected = if cancel { (revision, origin) } else { (revision + 1, shifted(origin, step, 0)) };
+            assert_eq!((h.state().session.revision(), first_symbol(&h)), expected, "group {group}");
+        }
+    }
+}
+
+/// M or G over a selected hierarchical or net label with an arrow in the same frame moves only
+/// the preview; Escape leaves the label in place.
+#[test]
+fn an_arrow_in_the_frame_of_a_label_pickup_moves_only_the_preview() {
+    for (net, key) in [(false, Key::M), (false, Key::G), (true, Key::M), (true, Key::G)] {
+        let case = format!("net label {net}, {key:?}");
+        let mut h = empty_editor();
+        let revision = h.state().session.revision();
+        let (command, params) = if net {
+            (net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":0,"y_nm":0,"expected_revision":revision}))
+        } else {
+            (engine_hierarchy::ADD_LABEL, json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}))
+        };
+        h.state_mut().run(command, &params);
+        h.run();
+        let over = if net { screen(&h, grid(0, 0)) + egui::vec2(10., 0.) } else { screen(&h, grid(-2, 0)) };
+        point_click(&mut h, over);
+        let before = h.state().session.snapshot().unwrap();
+        press_with_right(&mut h, key);
+        assert!(h.state().views.active.schematic.tool.is_some(), "{case}");
+        assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "{case}: only the preview moves");
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none(), "{case}");
+        assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "{case}");
     }
 }
 
@@ -335,4 +410,129 @@ fn arrows_leave_the_selection_alone_during_a_duplicate_preview() {
     h.run();
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert!(h.state().views.active.schematic.clipboard.active());
+}
+
+/// Hold `key` for one press and one repeat, then release it.
+fn hold(h: &mut Harness<'_, PcbApp>, key: Key) {
+    for _ in 0..2 {
+        h.key_down(key);
+        h.run();
+    }
+    h.key_up(key);
+    h.run();
+}
+
+/// A clicked sheet symbol moves with its pins and a clicked sheet pin slides along its edge, each
+/// with the wire still attached and a held key as one undo step. An arrow straight away from the edge
+/// leaves the pin where it is, and a snap spacing finer than the drawing unit still moves it.
+#[test]
+fn arrows_nudge_a_clicked_sheet_and_a_clicked_sheet_pin() {
+    use crate::hierarchy::Kind;
+    use hierarchy::{movable_sheet, wired_sheet_pin};
+    for fine in [false, true] {
+        let mut h = movable_sheet(1400.);
+        let pin = wired_sheet_pin(&mut h);
+        let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+        if fine {
+            assert!(h.state_mut().views.active.camera.set_snap_nm(GRID_NM / 2));
+        }
+        let step = h.state().views.active.camera.snap_nm();
+        let sheet = h.state().session.project().unwrap().sheet_symbols()[0].id;
+        let place = |h: &Harness<'_, PcbApp>| {
+            let project = h.state().session.project().unwrap();
+            (project.sheet_symbols()[0].at, project.endpoint_position(end).unwrap())
+        };
+        let before = h.state().session.snapshot().unwrap();
+        let (at, pin_at) = place(&h);
+        let ends = wire_ends(&h);
+        assert!(ends[0].contains(&end));
+        for (kind, id, key, moved) in [
+            (Kind::Sheet, sheet, Key::ArrowLeft, (shifted(at, -2 * step, 0), shifted(pin_at, -2 * step, 0))),
+            (Kind::SheetPin, pin, Key::ArrowDown, (at, shifted(pin_at, 0, 2 * GRID_NM))),
+            (Kind::SheetPin, pin, Key::ArrowUp, (at, shifted(pin_at, 0, -2 * GRID_NM))),
+            (Kind::SheetPin, pin, Key::ArrowRight, (at, pin_at)),
+        ] {
+            let case = format!("{} {key:?}, fine {fine}", kind.name());
+            h.state_mut().select(Selection::default());
+            h.state_mut().views.active.schematic.selected_hierarchy = Some((kind, id));
+            hover_canvas(&mut h);
+            hold(&mut h, key);
+            assert_eq!(h.state().message, None, "{case}");
+            assert_eq!(place(&h), moved, "{case}");
+            assert_eq!(wire_ends(&h), ends, "{case}: the wire stays attached");
+            assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((kind, id)), "{case}: it stays selected");
+            if moved != (at, pin_at) {
+                h.state_mut().run("edit.undo", &json!({}));
+                h.run();
+            }
+            assert_same_content(&before, &h.state().session.snapshot().unwrap());
+        }
+    }
+}
+
+/// With a snap spacing finer than the drawing unit, a label selected with a loose sheet pin takes the
+/// pin's whole steps, so the two stay together both ways. With the sheet selected too, the pin is
+/// carried and the group keeps the fine step.
+#[test]
+fn a_mixed_selection_with_a_loose_sheet_pin_moves_together() {
+    use hierarchy::{movable_sheet, wired_sheet_pin};
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(engine_hierarchy::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":-8 * GRID_NM,"expected_revision":revision}));
+    assert!(h.state_mut().views.active.camera.set_snap_nm(GRID_NM / 2));
+    h.run();
+    let place = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        (project.hierarchical_labels()[0].at, project.endpoint_position(end).unwrap())
+    };
+    let (sheet, label) = {
+        let project = h.state().session.project().unwrap();
+        (project.sheet_symbols()[0].id, project.hierarchical_labels()[0].id)
+    };
+    let (label_at, pin_at) = place(&h);
+    for (carried, step) in [(false, GRID_NM), (true, GRID_NM / 2)] {
+        for (key, way) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
+            let items = Selection {
+                sheet_pins: [format!("label-{pin}")].into(),
+                hierarchical_labels: [format!("label-{label}")].into(),
+                sheets: carried.then(|| format!("sheet-symbol-{sheet}")).into_iter().collect(),
+                ..Selection::default()
+            };
+            h.state_mut().select(items);
+            hover_canvas(&mut h);
+            hold(&mut h, key);
+            let case = format!("{key:?}, sheet selected {carried}");
+            assert_eq!(h.state().message, None, "{case}");
+            assert_eq!(place(&h), (shifted(label_at, 0, 2 * way * step), shifted(pin_at, 0, 2 * way * step)), "{case}");
+            h.state_mut().run("edit.undo", &json!({}));
+            h.run();
+        }
+    }
+}
+
+/// A clicked hierarchical label moves with the arrows, and not while the Selection filters leave
+/// labels out.
+#[test]
+fn arrows_nudge_a_clicked_hierarchical_label() {
+    use crate::hierarchy::Kind;
+    let mut h = empty_editor();
+    let step = h.state().views.active.camera.snap_nm();
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine_hierarchy::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let place = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().hierarchical_labels()[0].at;
+    let (at, id) = (place(&h), h.state().session.project().unwrap().hierarchical_labels()[0].id);
+    h.state_mut().views.active.schematic.selected_hierarchy = Some((Kind::Label, id));
+    hover_canvas(&mut h);
+    hold(&mut h, Key::ArrowRight);
+    assert_eq!((h.state().message.as_ref(), place(&h)), (None, shifted(at, 2 * step, 0)));
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(place(&h), at, "a held key is one undo step");
+    h.state_mut().views.active.filters.labels = false;
+    hold(&mut h, Key::ArrowRight);
+    assert_eq!(place(&h), at);
 }
