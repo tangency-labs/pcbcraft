@@ -1001,3 +1001,38 @@ fn split_wires_keep_their_order_through_a_save_and_reopen() {
     let reopened = crate::persistence::decode_documents(&documents).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), documents);
 }
+
+/// The new sheet's paper lies around the moved circuit wherever that was on the parent, without
+/// moving it. A merge then puts every part back where it was.
+#[test]
+fn split_places_the_paper_around_the_moved_circuit() {
+    for (x, y) in [(0, 0), (160 * GRID_NM, 120 * GRID_NM), (-200 * GRID_NM, 90 * GRID_NM)] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        let sheet = s.project().unwrap().sheet_target();
+        let parts = [resistor(&mut s, x, y), resistor(&mut s, x, y + 10 * GRID_NM)];
+        let outside = resistor(&mut s, x - 60 * GRID_NM, y);
+        connect(&mut s, pin(&parts[0], "2"), pin(&parts[1], "2"));
+        connect(&mut s, pin(&parts[0], "1"), pin(&outside, "2"));
+        let places = |s: &Session| {
+            s.project().unwrap().all_symbols().map(|symbol| (symbol.id(), symbol.position)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = places(&s);
+
+        apply(&mut s, SPLIT, json!({"items":{"symbols":parts,"wires":[]},"name":"Edge"}));
+        assert_eq!(places(&s), before);
+        let child = sheet_named(&s, "Edge");
+        let view = s.project().unwrap().for_sheet(child).unwrap();
+        let [low, high] = view.page().unwrap().corners();
+        let [min, max] = view.drawing_bounds().unwrap();
+        assert!(
+            low.x_nm < min.x_nm && low.y_nm < min.y_nm && high.x_nm > max.x_nm && high.y_nm > max.y_nm,
+            "{low:?} {high:?} around {min:?} {max:?}"
+        );
+        assert_eq!((low.x_nm % GRID_NM, low.y_nm % GRID_NM), (0, 0));
+
+        apply(&mut s, MERGE, json!({"sheet":child.id()}));
+        assert_eq!(places(&s), before);
+        assert_eq!(s.project().unwrap().sheet_target(), sheet);
+    }
+}

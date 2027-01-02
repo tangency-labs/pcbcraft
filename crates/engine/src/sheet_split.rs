@@ -570,6 +570,7 @@ fn unreached(sheet: &SheetEndpoints<'_>, nets: &EndpointNets<'_>, hub: WireEndpo
 /// of a port end on that label. On the parent, the matching sheet pin is wired to every point
 /// a cut wire left from, so no wire ends where a moved pin was, and to any member still apart.
 /// Cut wires of global nets are removed, and each side rejoins through its global anchor.
+/// The child's paper is placed around what moved, as [`Page::around`](crate::sheets::page::Page::around) does.
 fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut u64) -> Result<Project, CommandError> {
     let moved = &plan.moved;
     let parent = project.sheet_index;
@@ -712,6 +713,9 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
         let wire = Wire { ordinal: allocate(cursor)?, endpoints, bends: None, locked: false };
         Arc::make_mut(&mut next.sheet_mut().wires).push(wire);
     }
+    next.sheet_index = inner;
+    let paper = crate::sheets::page::Page::around(next.drawing_bounds());
+    next.sheet_mut().page = Some(paper);
     next.sheet_index = parent;
     next.prune_junctions();
     forget_connectivity(&mut next);

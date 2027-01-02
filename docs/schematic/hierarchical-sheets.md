@@ -285,7 +285,8 @@ changes until **Move to Sheet**; Cancel leaves the project as it was.
 
 `schematic.split_sheet` applies the same plan with the same parameters plus
 `expected_revision`, and optionally `x_nm` and `y_nm` (given together) for the
-new sheet symbol; by default it sits where the moved objects were. Symbols, part
+new sheet symbol; by default it sits where the moved objects were. The new sheet gets
+the smallest paper that holds the moved objects, placed around them. Symbols, part
 instances, junctions and net labels keep their IDs, references and positions on
 the new child sheet. Wires that move whole keep their IDs and routes. Each port
 becomes a hierarchical label in the child and a matching pin on the sheet
