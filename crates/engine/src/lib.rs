@@ -599,6 +599,8 @@ enum ParamKind {
     MeanderSide,
     /// How a tuned segment's meander bumps are chosen and placed.
     MeanderLayout,
+    /// The shape of a tuned segment's meander bumps.
+    MeanderCorners,
     /// Where a differential pair's tracks converge between their pads and the coupled run.
     PairConverge,
     FootprintPitch,
@@ -1194,6 +1196,7 @@ impl ParamKind {
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
             Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
+            Self::MeanderCorners => json!({"type":"string","enum":board::track::meander::Corners::ALL}),
             Self::PairConverge => json!({"type":"string","enum":board::track::PAIR_CONVERGE}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::CircleRadius => board::transform::circle::radius_schema(),
@@ -2576,6 +2579,8 @@ impl ParamKind {
             Self::MeanderSide => Err("must be left, right or both"),
             Self::MeanderLayout if value.as_str().is_some_and(|layout| board::track::meander::Layout::ALL.contains(&layout)) => Ok(()),
             Self::MeanderLayout => Err("must be spread or packed"),
+            Self::MeanderCorners if value.as_str().is_some_and(|corners| board::track::meander::Corners::ALL.contains(&corners)) => Ok(()),
+            Self::MeanderCorners => Err("must be chamfer or round"),
             Self::PairConverge if value.as_str().is_some_and(|at| board::track::PAIR_CONVERGE.contains(&at)) => Ok(()),
             Self::PairConverge => Err("must be pads or pair"),
             Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
@@ -6590,6 +6595,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Edge-to-edge gap between parallel parts of the meander; omitted uses the larger of the clearance rule between the track's net and itself and three track widths",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "corners",
+                required: false,
+                summary: "chamfer (default): rectangular bumps with 45-degree corners; round: every bump ends in a half circle width plus spacing across, centerline to centerline",
+                kind: ParamKind::MeanderCorners,
             },
             Param {
                 name: "chamfer_nm",

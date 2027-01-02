@@ -2659,6 +2659,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut report = None;
     let mut fragments = None;
     let mut contact_check = None;
+    let mut new_arcs = Vec::new();
     let mut bent_drags = BTreeSet::new();
     let mut reshaped_sources = BTreeSet::new();
     let mut first_segment_width_nm = None;
@@ -2855,6 +2856,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         report = Some(replaced.report);
         fragments = replaced.origins;
         contact_check = Some(replaced.contacts);
+        new_arcs = replaced.arcs;
     } else if command == SET_TRACK_WIDTH {
         let changed = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         if changed.is_empty() {
@@ -2922,7 +2924,10 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         None
     };
     validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
-    if tracks == project.board.tracks && vias == project.board.vias {
+    if !new_arcs.is_empty() && !project.board.teardrops.is_empty() {
+        return Err(CommandError::Unavailable(super::teardrop::UNSUPPORTED.into()));
+    }
+    if tracks == project.board.tracks && vias == project.board.vias && new_arcs.is_empty() {
         return Ok(CandidateEdit {
             candidate: None,
             added,
@@ -2939,6 +2944,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if !new_arcs.is_empty() {
+        board.arcs.extend(new_arcs);
+        board.arcs.sort_by_key(|arc| arc.id);
+        super::arc::validate(&next, &next.board.arcs).map_err(CommandError::InvalidParams)?;
+    }
+    let board = std::sync::Arc::make_mut(&mut next.board);
     if let Some(origins) = replacements.as_ref() {
         retarget_replacement_teardrops(board, origins);
     }

@@ -25,8 +25,9 @@ use super::*;
 use crate::board_appearance::Connectivity;
 use pcbcraft_chrome::units::Unit;
 use pcbcraft_engine::board::{
+    arc::geometry::ArcGeometry,
     matching_groups::Member,
-    track::{PairRole, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, coupled_gap_nm, pair_for_membership},
+    track::{MIN_WIDTH_NM, PairRole, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, coupled_gap_nm, meander::PathArc, pair_for_membership},
 };
 use serde_json::Value;
 
@@ -252,7 +253,7 @@ impl TuneTool {
         let (command, _) = command_for(&target.copper);
         let report = &report[if command == TUNE_PAIR_LENGTH { "tune_pair_length" } else { "tune_track_length" }];
         let paths: Vec<Vec<Point>> = match &target.copper {
-            Copper::Track(_) => vec![serde_json::from_value(report["points"].clone()).unwrap_or_default()],
+            Copper::Track(_) => vec![drawn_path(report)],
             Copper::Pair { .. } => {
                 ["positive", "negative"].iter().map(|role| serde_json::from_value(report[*role]["points"].clone()).unwrap_or_default()).collect()
             }
@@ -522,10 +523,29 @@ pub(crate) fn request(
     Some(params)
 }
 
-/// The command and the copper part of its parameters for `copper`.
+/// The path of a tune `report` as the canvas draws it: its points, with each half circle in short
+/// chords. An arc that does not resolve is drawn as its chord.
+fn drawn_path(report: &Value) -> Vec<Point> {
+    let points: Vec<Point> = serde_json::from_value(report["points"].clone()).unwrap_or_default();
+    let arcs: Vec<PathArc> = serde_json::from_value(report["arcs"].clone()).unwrap_or_default();
+    let mut path = Vec::with_capacity(points.len());
+    path.extend(points.first());
+    for (segment, pair) in points.windows(2).enumerate() {
+        let arc = arcs.iter().find(|arc| arc.segment == segment);
+        if let Some(arc) = arc.and_then(|arc| ArcGeometry::from_stroke(arc.center, pair[0], pair[1], arc.direction, MIN_WIDTH_NM).ok()) {
+            path.extend(super::rounded::arc_points(&arc));
+        }
+        path.push(pair[1]);
+    }
+    path.dedup();
+    path
+}
+
+/// The command and the copper part of its parameters for `copper`. A single track gets half-circle
+/// bumps; a pair's tracks keep 45-degree corners.
 fn command_for(copper: &Copper) -> (&'static str, Value) {
     match copper {
-        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id})),
+        Copper::Track(track) => (TUNE_TRACK_LENGTH, json!({"track": track.id, "corners": "round"})),
         Copper::Pair { pair, positive, negative } => {
             (TUNE_PAIR_LENGTH, json!({"pair": pair, "positive_track": positive.id, "negative_track": negative.id}))
         }

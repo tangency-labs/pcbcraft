@@ -8,6 +8,7 @@ fn spec(add_nm: i64) -> Spec {
         end: Point { x_nm: 20_000_000, y_nm: 0 },
         width_nm: 200_000,
         spacing_nm: 200_000,
+        corners: Corners::Chamfer,
         chamfer_nm: None,
         amplitude_min_nm: None,
         amplitude_max_nm: 1_500_000,
@@ -94,7 +95,7 @@ fn never_runs_closer_to_itself_than_the_spacing() {
     // The smallest amplitude the floor allows still keeps the spacing.
     let mut floor = spec(1);
     floor.amplitude_max_nm = 600_000;
-    floor.add_nm = bump_gain(600_000., 200_000.).floor() as i64;
+    floor.add_nm = Corners::Chamfer.gain(600_000., 200_000.).floor() as i64;
     let meander = plan(&floor).unwrap();
     assert_eq!(meander.amplitude_nm, (600_000, 600_000));
     assert_self_spacing(&meander.points, 400_000, 0.);
@@ -274,7 +275,7 @@ fn capacity_is_the_most_the_segment_holds_at_full_height() {
 fn at_most_takes_the_most_a_bump_count_reaches_under_the_cap() {
     let mut base = spec(0);
     (base.end.x_nm, base.spacing_nm, base.amplitude_max_nm) = (4_000_000, 100_000, 600_000);
-    let (least, one) = (bump_gain(450_000., 150_000.), bump_gain(600_000., 150_000.).floor() as i64);
+    let (least, one) = (Corners::Chamfer.gain(450_000., 150_000.), Corners::Chamfer.gain(600_000., 150_000.).floor() as i64);
     assert_eq!(at_most(&base, 900_000).unwrap(), one);
     // A cap exactly at two bumps' lowest length gets two bumps, in both layouts.
     let two = (2. * least).ceil() as i64;
@@ -318,7 +319,7 @@ fn at_most_keeps_a_count_the_planner_accepts_by_rounding() {
     let mut base = spec(0);
     (base.end.x_nm, base.width_nm, base.spacing_nm) = (30_000_000, 250_000, 750_000);
     (base.amplitude_min_nm, base.amplitude_max_nm) = (Some(1_500_000), 1_500_000);
-    let two = 2. * bump_gain(1_500_000., 500_000.);
+    let two = 2. * Corners::Chamfer.gain(1_500_000., 500_000.);
     let cap = two.floor() as i64;
     assert!(two.ceil() as i64 > cap, "the case needs a fractional two-bump length: {two}");
     for layout in [Layout::Spread, Layout::Packed] {
@@ -345,4 +346,81 @@ fn the_point_limit_is_named_when_it_caps_the_bumps() {
     assert!(error.contains("the path point limit allows at most 2 bumps"), "{error}");
     let error = plan(&spec(60_000_000)).unwrap_err();
     assert!(error.contains("the segment holds at most"), "{error}");
+}
+
+/// `spec` with round bumps.
+fn round(add_nm: i64) -> Spec {
+    Spec { corners: Corners::Round, ..spec(add_nm) }
+}
+
+/// The path as short straight chords, for distances.
+fn chords(meander: &Meander) -> Vec<Vec<Point>> {
+    let piece = |(segment, pair): (usize, &[Point])| match meander.arcs.iter().find(|arc| arc.segment == segment) {
+        Some(arc) => ArcGeometry::from_stroke(arc.center, pair[0], pair[1], arc.direction, 100_000).unwrap().display_points(10.),
+        None => pair.to_vec(),
+    };
+    meander.points.windows(2).enumerate().map(piece).collect()
+}
+
+/// Every bump ends in a half circle one pitch across, neighbours join in another, and quarter
+/// circles lead in and out, tangent to the legs.
+#[test]
+fn round_bumps_end_in_half_circles_of_the_pitch() {
+    let plan = plan(&Spec { layout: Layout::Packed, ..round(6_000_000) }).unwrap();
+    assert!(plan.bumps >= 2, "{plan:?}");
+    assert_eq!((plan.pitch_nm, plan.chamfer_nm), (400_000, 200_000));
+    assert_eq!(plan.arcs.len(), 2 * plan.bumps + 1, "one arc per top, one between bumps and one at each end");
+    let sweeps: Vec<f64> = plan
+        .arcs
+        .iter()
+        .map(|arc| {
+            let (start, end) = (plan.points[arc.segment], plan.points[arc.segment + 1]);
+            let geometry = ArcGeometry::from_stroke(arc.center, start, end, arc.direction, 100_000).unwrap();
+            assert!((geometry.radius() - 200_000.).abs() < 1.5);
+            geometry.sweep().to_degrees()
+        })
+        .collect();
+    let ends = [sweeps[0], sweeps[sweeps.len() - 1]];
+    assert!(ends.iter().all(|sweep| (sweep - 90.).abs() < 0.01), "{sweeps:?}");
+    assert!(sweeps[1..sweeps.len() - 1].iter().all(|sweep| (sweep - 180.).abs() < 0.01), "{sweeps:?}");
+    let highest = chords(&plan).iter().flatten().map(|p| p.y_nm).min().unwrap();
+    assert!((highest + plan.amplitude_nm.1).abs() <= 2, "left is up, as high as the amplitude says: {highest}");
+}
+
+/// Round bumps reach the length at any angle, on either side, in both layouts, and legs keep
+/// the pitch.
+#[test]
+fn round_bumps_reach_the_length_and_keep_the_spacing() {
+    for (x_nm, y_nm) in [(20_000_000, 0), (0, -20_000_000), (14_142_135, 14_142_137), (-17_320_509, 9_999_998)] {
+        for side in [Side::Left, Side::Right, Side::Both] {
+            for (layout, add) in [(Layout::Spread, 2_345_678), (Layout::Packed, 9_876_543)] {
+                for spacing_nm in [200_000, 150_001, 450_000] {
+                    let plan = plan(&Spec { end: Point { x_nm, y_nm }, side, layout, spacing_nm, ..round(add) }).unwrap();
+                    assert!((plan.added_nm - add as f64).abs() < 100., "{} for {add}", plan.added_nm);
+                    let pieces = chords(&plan);
+                    // Pieces less than half a circle apart along the path are parts of one curve.
+                    let turn = std::f64::consts::PI * plan.chamfer_nm as f64 - 25.;
+                    for i in 0..pieces.len() {
+                        for j in (i + 3..pieces.len()).filter(|&j| pieces[i + 1..j].iter().map(|piece| polyline_length(piece)).sum::<f64>() >= turn) {
+                            let near = |a: &[Point], b: &[Point]| segment_distance(a[0], a[1], b[0], b[1]);
+                            let gap = pieces[i].windows(2).flat_map(|a| pieces[j].windows(2).map(move |b| near(a, b))).fold(f64::INFINITY, f64::min);
+                            assert!(gap >= (200_000 + spacing_nm) as f64 - 25., "pieces {i} and {j} are {gap} nm apart: {plan:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The lowest round bump is one pitch high and takes two pitches of track.
+#[test]
+fn the_lowest_round_bump_is_one_pitch_high() {
+    let tight = Spec { width_nm: 150_000, spacing_nm: 450_000, amplitude_max_nm: 600_000, ..round(1) };
+    let end = |x_nm| Point { x_nm, y_nm: 0 };
+    let most = capacity(&Spec { end: end(2_400_000), ..tight }).unwrap();
+    let lowest = plan(&Spec { end: end(2_400_000), add_nm: most, ..tight }).unwrap();
+    assert_eq!((lowest.bumps, lowest.amplitude_nm.1), (1, 600_000));
+    assert!(capacity(&Spec { end: end(2_399_000), ..tight }).unwrap_err().contains("one bump needs at least 2400000 nm"));
+    assert!(plan(&Spec { amplitude_max_nm: 599_999, ..tight }).unwrap_err().contains("below the minimum amplitude 600000 nm"));
 }

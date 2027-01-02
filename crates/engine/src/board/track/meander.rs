@@ -1,18 +1,28 @@
 //! Pure meander geometry for length tuning one straight track segment.
 //!
-//! A meander replaces the middle of a segment with rectangular bumps whose corners are cut at
-//! 45 degrees. Each bump rises perpendicular to the segment, runs across its top and returns
+//! A meander replaces the middle of a segment with bumps, in one of two shapes ([`Corners`]).
+//!
+//! [`Corners::Round`] bumps end in a half circle whose diameter is one pitch (`width + spacing`,
+//! centerline to centerline), so their two legs are exactly the spacing apart. A quarter circle of
+//! the same radius `r` leads in and out, and two neighbouring bumps on one side with no gap between
+//! them join in the same half circle. A bump of amplitude `A` adds `2A - 4r(2 - pi/2)` and is at
+//! least one pitch high.
+//!
+//! [`Corners::Chamfer`] bumps are rectangular with corners cut at 45 degrees. Each bump rises perpendicular to the segment, runs across its top and returns
 //! to the segment's line, so a bump of amplitude `A` with corner cut `c` adds
 //! `2A - 4c(2 - sqrt 2)` of centerline length: two legs of `A`, less what four 45-degree cuts
 //! save over square corners. This is plain plane geometry; no other tool's code is used.
 //!
-//! The layout keeps every part of the path at least one pitch (`width + spacing`, centerline to
+//! The chamfered layout keeps every part of the path at least one pitch (`width + spacing`, centerline to
 //! centerline) from any part that is not within two segments of it along the path, so the
 //! copper of a bump never comes closer than `spacing` to the copper of another part of the
 //! same meander. That needs legs one pitch plus two corner cuts apart and an amplitude of at
 //! least one pitch plus one corner cut.
 
-use crate::schematic::Point;
+use crate::{
+    board::arc::{Direction, geometry::ArcGeometry, validate_arc_geometry},
+    schematic::Point,
+};
 use serde::{Deserialize, Serialize};
 
 /// Which side of the segment the bumps rise on, looking along the segment from its start point
@@ -36,6 +46,44 @@ pub enum Side {
 impl Side {
     /// The accepted wire spellings, in schema order.
     pub const ALL: [&'static str; 3] = ["left", "right", "both"];
+}
+
+/// The shape of the bumps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Corners {
+    /// Rectangular bumps with every corner cut at 45 degrees.
+    #[default]
+    Chamfer,
+    /// Bumps that end in half circles one pitch across.
+    Round,
+}
+
+impl Corners {
+    /// The accepted wire spellings, in schema order.
+    pub const ALL: [&'static str; 2] = ["chamfer", "round"];
+
+    /// Length the four corners of one bump save over square ones, with corner cut or radius `cut`.
+    fn loss(self, cut: f64) -> f64 {
+        4. * cut
+            * match self {
+                Self::Chamfer => 2. - std::f64::consts::SQRT_2,
+                Self::Round => 2. - std::f64::consts::FRAC_PI_2,
+            }
+    }
+
+    /// Length one bump of amplitude `amplitude` adds with corner cut or radius `cut`.
+    fn gain(self, amplitude: f64, cut: f64) -> f64 {
+        2. * amplitude - self.loss(cut)
+    }
+
+    /// Most path points one bump takes.
+    fn points(self) -> usize {
+        match self {
+            Self::Chamfer => 8,
+            Self::Round => 6,
+        }
+    }
 }
 
 /// How bumps are chosen and placed along the segment.
@@ -66,10 +114,12 @@ pub struct Spec {
     pub width_nm: i64,
     /// Edge-to-edge gap kept between parallel parts of the meander.
     pub spacing_nm: i64,
+    pub corners: Corners,
     /// Length of each 45-degree corner cut along both legs it joins; `None` is half the pitch.
+    /// Not used by [`Corners::Round`].
     pub chamfer_nm: Option<i64>,
     /// Smallest bump height (centerline offset of a bump's top from the segment's line);
-    /// `None` uses the floor of one pitch plus one corner cut.
+    /// `None` uses the floor: one pitch plus one corner cut, or one pitch for round bumps.
     pub amplitude_min_nm: Option<i64>,
     /// Largest bump height.
     pub amplitude_max_nm: i64,
@@ -86,16 +136,29 @@ pub struct Spec {
     pub max_points: usize,
 }
 
+/// One curved piece of a planned path: the piece from the path point at `segment` to the next one
+/// is a circular arc around `center`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathArc {
+    pub segment: usize,
+    pub center: Point,
+    pub direction: Direction,
+}
+
 /// A planned meander path and the figures it was built from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meander {
     /// Path vertices from `start` to `end`, integer nanometres, neighbours distinct.
     pub points: Vec<Point>,
+    /// The curved pieces, by ascending segment; every other piece is straight.
+    pub arcs: Vec<PathArc>,
     pub bumps: usize,
     /// Smallest and largest bump height used; they differ by at most 1 nm.
     pub amplitude_nm: (i64, i64),
     /// Centerline distance between neighbouring legs.
     pub pitch_nm: i64,
+    /// The corner cut, or the arcs' radius for round bumps.
     pub chamfer_nm: i64,
     /// Centerline length the path adds over the straight segment, measured on the rounded
     /// points.
@@ -107,14 +170,59 @@ pub fn polyline_length(points: &[Point]) -> f64 {
     points.windows(2).map(|pair| ((pair[1].x_nm - pair[0].x_nm) as f64).hypot((pair[1].y_nm - pair[0].y_nm) as f64)).sum()
 }
 
-/// Length one bump of amplitude `amplitude` adds with corner cut `chamfer`.
-fn bump_gain(amplitude: f64, chamfer: f64) -> f64 {
-    2. * amplitude - corner_loss(chamfer)
+/// The centerline length of a path whose pieces are straight except for `arcs`, in nanometres. An
+/// arc that does not resolve counts as its chord.
+pub fn path_length(points: &[Point], arcs: &[PathArc]) -> f64 {
+    let curved = arcs.iter().filter_map(|arc| {
+        let (start, end) = (*points.get(arc.segment)?, *points.get(arc.segment + 1)?);
+        let geometry = ArcGeometry::from_stroke(arc.center, start, end, arc.direction, super::MIN_WIDTH_NM).ok()?;
+        Some(geometry.radius() * geometry.sweep() - polyline_length(&[start, end]))
+    });
+    polyline_length(points) + curved.sum::<f64>()
 }
 
-/// Length four 45-degree corner cuts of `chamfer` save over square corners.
-fn corner_loss(chamfer: f64) -> f64 {
-    4. * chamfer * (2. - std::f64::consts::SQRT_2)
+/// A path being drawn in whole nanometres. An arc that ends where the next begins, around the
+/// same center in the same direction, is one arc.
+struct Drawn {
+    points: Vec<Point>,
+    arcs: Vec<PathArc>,
+    /// The planned center of the last piece when that is an arc, along and across the segment.
+    around: Option<(i64, i64)>,
+}
+
+impl Drawn {
+    /// Draw straight on to `to`; nothing when the path is already there.
+    fn line(&mut self, to: Point) {
+        if self.points.last() != Some(&to) {
+            self.points.push(to);
+            self.around = None;
+        }
+    }
+
+    /// Draw an arc on to `to` around `around`, which is `ideal` on the board. The center is the
+    /// grid point close to `ideal` from which both ends are most nearly equally far, since the
+    /// rounded ends rarely share the rounded center's circle. Fails when none fits both ends.
+    fn arc(&mut self, to: Point, around: (i64, i64), ideal: Point, direction: Direction) -> Result<(), String> {
+        let joined = self.around == Some(around) && self.arcs.last().is_some_and(|last| last.direction == direction);
+        if joined {
+            self.points.pop();
+            self.arcs.pop();
+        }
+        let Some(&from) = self.points.last() else { return Err("the meander has no start".into()) };
+        let distance = |a: Point, b: Point| ((a.x_nm - b.x_nm) as f64).hypot((a.y_nm - b.y_nm) as f64);
+        let center = (-2..=2)
+            .flat_map(|dx| (-2..=2).map(move |dy| Point { x_nm: ideal.x_nm + dx, y_nm: ideal.y_nm + dy }))
+            .filter(|&center| validate_arc_geometry(center, from, to).is_ok())
+            .min_by(|&a, &b| {
+                let miss = |center| (distance(center, from) - distance(center, to)).abs() + distance(center, ideal) / 4.;
+                miss(a).total_cmp(&miss(b))
+            })
+            .ok_or("a half circle of the meander does not fit the nanometre grid; use a larger spacing")?;
+        self.arcs.push(PathArc { segment: self.points.len() - 1, center, direction });
+        self.points.push(to);
+        self.around = Some(around);
+        Ok(())
+    }
 }
 
 /// Plan equal bumps that add `add_nm` within the amplitude limits, keeping at least one pitch
@@ -150,8 +258,8 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     let Room { pitch, chamfer, leg_pitch, min, length, ranged, low, high, window, fit, point_limited } = room(spec)?;
     let (dx, dy) = ((spec.end.x_nm - spec.start.x_nm) as f64, (spec.end.y_nm - spec.start.y_nm) as f64);
     let span = |n: usize| (2 * n as i64 - 1) * leg_pitch + 2 * chamfer;
-    let (add, loss) = (spec.add_nm as f64, corner_loss(chamfer as f64));
-    let most = bump_gain(spec.amplitude_max_nm as f64, chamfer as f64);
+    let (add, loss) = (spec.add_nm as f64, spec.corners.loss(chamfer as f64));
+    let most = spec.corners.gain(spec.amplitude_max_nm as f64, chamfer as f64);
     let too_much = || {
         if point_limited {
             return format!(
@@ -190,7 +298,7 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     let (base, extra) = (total / bumps as i64, (total % bumps as i64) as usize);
     let top = base + i64::from(extra > 0);
     if base < min {
-        let least = bump_gain(min as f64, chamfer as f64);
+        let least = spec.corners.gain(min as f64, chamfer as f64);
         return Err(if bumps == 1 {
             format!("{} nm is less than one bump of amplitude {min} nm adds ({least:.0} nm); lower amplitude_min_nm or spacing", spec.add_nm)
         } else {
@@ -232,7 +340,7 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
         x_nm: spec.start.x_nm + (along as f64 * ux + across as f64 * nx).round() as i64,
         y_nm: spec.start.y_nm + (along as f64 * uy + across as f64 * ny).round() as i64,
     };
-    let mut points = vec![spec.start];
+    let mut path = Drawn { points: vec![spec.start], arcs: Vec::new(), around: None };
     for (bump, start) in starts.iter().enumerate() {
         let amplitude = base + i64::from(bump < extra);
         let sign = match spec.side {
@@ -243,6 +351,19 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
         };
         let up = start + chamfer;
         let down = up + leg_pitch;
+        if spec.corners == Corners::Round {
+            // Rising on the left turns left into the bump, right around its top and left out of it.
+            let (turn, over) =
+                if sign > 0 { (Direction::Counterclockwise, Direction::Clockwise) } else { (Direction::Clockwise, Direction::Counterclockwise) };
+            let at = |along: i64, across: i64| place(along, sign * across);
+            path.line(at(up - chamfer, 0));
+            path.arc(at(up, chamfer), (up - chamfer, sign * chamfer), at(up - chamfer, chamfer), turn)?;
+            path.line(at(up, amplitude - chamfer));
+            path.arc(at(down, amplitude - chamfer), (up + chamfer, sign * (amplitude - chamfer)), at(up + chamfer, amplitude - chamfer), over)?;
+            path.line(at(down, chamfer));
+            path.arc(at(down + chamfer, 0), (down + chamfer, sign * chamfer), at(down + chamfer, chamfer), turn)?;
+            continue;
+        }
         for (along, across) in [
             (up - chamfer, 0),
             (up, chamfer),
@@ -253,21 +374,23 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
             (down, chamfer),
             (down + chamfer, 0),
         ] {
-            points.push(place(along, sign * across));
+            path.line(place(along, sign * across));
         }
     }
-    points.push(spec.end);
-    points.dedup();
-    let added_nm = polyline_length(&points) - length;
-    Ok(Meander { points, bumps, amplitude_nm: (base, base + i64::from(extra > 0)), pitch_nm: leg_pitch, chamfer_nm: chamfer, added_nm })
+    path.line(spec.end);
+    let Drawn { points, arcs, .. } = path;
+    let added_nm = path_length(&points, &arcs) - length;
+    Ok(Meander { points, arcs, bumps, amplitude_nm: (base, base + i64::from(extra > 0)), pitch_nm: leg_pitch, chamfer_nm: chamfer, added_nm })
 }
 
 /// The room one meander has on its segment, after the spacing and range checks.
 struct Room {
     /// Width plus spacing, centerline to centerline.
     pitch: i64,
+    /// The corner cut, or the radius of round corners.
     chamfer: i64,
-    /// Centerline distance between neighbouring legs: one pitch plus two corner cuts.
+    /// Centerline distance between neighbouring legs: one pitch plus two corner cuts, or the
+    /// diameter of a round bump's half circle.
     leg_pitch: i64,
     /// The smallest bump height allowed.
     min: i64,
@@ -291,17 +414,17 @@ struct Room {
 /// length to add is not looked at.
 fn room(spec: &Spec) -> Result<Room, String> {
     let pitch = spec.width_nm + spec.spacing_nm;
-    let chamfer = spec.chamfer_nm.unwrap_or(pitch / 2).max(1);
-    if spec.chamfer_nm.is_some_and(|c| c < 1 || c > pitch / 2) {
+    let round = spec.corners == Corners::Round;
+    // Rounded up, so a half circle of an odd pitch keeps the spacing.
+    let chamfer = if round { (pitch + 1) / 2 } else { spec.chamfer_nm.unwrap_or(pitch / 2).max(1) };
+    if !round && spec.chamfer_nm.is_some_and(|c| c < 1 || c > pitch / 2) {
         return Err(format!("chamfer_nm must be from 1 to half the pitch (width plus spacing), {} nm", pitch / 2));
     }
-    let leg_pitch = pitch + 2 * chamfer;
-    let floor = pitch + chamfer;
+    let (leg_pitch, floor) = if round { (2 * chamfer, 2 * chamfer) } else { (pitch + 2 * chamfer, pitch + chamfer) };
     let min = spec.amplitude_min_nm.unwrap_or(floor);
     if min < floor {
-        return Err(format!(
-            "amplitude_min_nm must be at least {floor} nm (width plus spacing plus one corner cut) so the bump's corners keep the spacing"
-        ));
+        let made_of = if round { "width plus spacing" } else { "width plus spacing plus one corner cut" };
+        return Err(format!("amplitude_min_nm must be at least {floor} nm ({made_of}) so the bump's corners keep the spacing"));
     }
     if spec.amplitude_max_nm < min {
         return Err(format!("amplitude_max_nm {} nm is below the minimum amplitude {min} nm", spec.amplitude_max_nm));
@@ -320,7 +443,7 @@ fn room(spec: &Spec) -> Result<Room, String> {
     let high = to.min(length - pitch as f64);
     let window = high - low as f64;
     let by_length = ((window - 2. * chamfer as f64) / leg_pitch as f64 + 1.) / 2.;
-    let by_points = spec.max_points.saturating_sub(2) / 8;
+    let by_points = spec.max_points.saturating_sub(2) / spec.corners.points();
     let fit = if by_length >= 1. { (by_length.floor() as usize).min(by_points) } else { 0 };
     let point_limited = by_length >= 1. && by_points <= by_length.floor() as usize;
     if fit == 0 {
@@ -352,7 +475,7 @@ pub fn capacity(spec: &Spec) -> Result<i64, String> {
         return Err("the track width must be positive and the spacing at least zero".into());
     }
     let room = room(spec)?;
-    Ok((room.fit as f64 * bump_gain(spec.amplitude_max_nm as f64, room.chamfer as f64)).floor() as i64)
+    Ok((room.fit as f64 * spec.corners.gain(spec.amplitude_max_nm as f64, room.chamfer as f64)).floor() as i64)
 }
 
 /// The most centerline length, at most `cap`, that some count of bumps on the segment of
@@ -366,7 +489,7 @@ pub fn at_most(spec: &Spec, cap: i64) -> Result<i64, String> {
         return Err("the track width must be positive and the spacing at least zero".into());
     }
     let room = room(spec)?;
-    let most = bump_gain(spec.amplitude_max_nm as f64, room.chamfer as f64);
+    let most = spec.corners.gain(spec.amplitude_max_nm as f64, room.chamfer as f64);
     // From the most bumps down, the cap or that count's full-height length, whichever is smaller,
     // and the first of these that `plan` accepts with that many bumps: eligibility then follows
     // the planner's own rounding of bump heights, in either layout. Requiring the count keeps one
