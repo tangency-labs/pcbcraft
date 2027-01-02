@@ -82,12 +82,16 @@ fn generated_item_round_trips_with_explicit_identity_and_metadata() {
     assert_eq!((definition.id.as_str(), definition.name.as_str()), ("r-0603-1608metric", "R_0603_1608Metric"));
     assert_eq!((decoded.reference_prefix.as_str(), decoded.default_value.as_str()), ("R", "10k"));
     assert!(
-        decoded.source.contains("IPC-7351 (February 2005)") && decoded.source.contains("table 3-5") && decoded.source.contains("level B"),
+        decoded.source.contains("IPC-7351 (February 2005) land pattern equations, table 3-5") && decoded.source.contains("level B"),
         "{}",
         decoded.source
     );
 
     let soic = generate(&soic8(), &soic8_request()).unwrap().item;
+    assert_eq!(
+        soic.source,
+        "Generated from IPC-7351B land pattern equations, IPC-7351 (February 2005) table 3-2, density level B; values before round-off"
+    );
     assert_eq!((soic.reference_prefix.as_str(), soic.default_value.as_str()), ("U", "SOIC-8_3.9x4.9mm_P1.27mm"));
 }
 
@@ -155,7 +159,7 @@ fn generated_reply_prepares_for_publication_without_changing_the_session() {
     let params = json!({"input": input_json(&soic8()), "footprint": serde_json::to_value(soic8_request()).unwrap()});
     let reply = session.execute(sources::GENERATE_LAND_PATTERN_FOOTPRINT, &params).unwrap();
     assert_eq!(reply["saved"], false);
-    assert_eq!(reply["standard_edition"], STANDARD_EDITION);
+    assert_eq!(reply["standard_edition"], "IPC-7351B");
     let manifest = new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     let prepared = session.execute(sources::PREPARE_PUBLICATION, &json!({"item": reply["item"], "documents": {"library.json": manifest}})).unwrap();
     let documents = prepared.to_string();

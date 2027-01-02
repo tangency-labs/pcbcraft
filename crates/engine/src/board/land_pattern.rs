@@ -1,11 +1,14 @@
 //! Surface-mount land patterns computed from a component's dimension limits.
 //!
-//! The calculator follows the land pattern equations of IPC-7351 (February 2005), section
-//! 3.1.5: the outer land extent `Z`, the inner gap `G` and the land width `X` combine the
-//! component's least-material dimensions, a solder fillet goal for the toe, heel and side,
-//! and the root-sum-square of the component, fabrication (`F`) and placement (`P`)
-//! tolerances. The fillet goals come from Tables 3-2, 3-3, 3-5 and 3-6 for the selected
-//! density level. Values are returned before the standard's round-off, in whole nanometers.
+//! The calculator follows the land pattern equations of IPC-7351, section 3.1.5: the outer
+//! land extent `Z`, the inner gap `G` and the land width `X` combine the component's
+//! least-material dimensions, a solder fillet goal for the toe, heel and side, and the
+//! root-sum-square of the component, fabrication (`F`) and placement (`P`) tolerances. The
+//! fillet goals come from Tables 3-2, 3-3, 3-5 and 3-6 of the February 2005 edition for the
+//! selected density level. Chips follow that edition throughout; gull-wing packages take the
+//! realistic maximum inner span `Smax` from IPC-7351B, which centers the root-sum-square
+//! tolerance between the worst-case limits. Values are returned before the standard's
+//! round-off, in whole nanometers.
 //!
 //! Every length is an integer number of nanometers, as in the footprint definition. The
 //! resulting lands use the footprint's local axes (positive Y down): two-terminal chips lie
@@ -24,8 +27,10 @@ pub mod generate;
 pub mod presets;
 pub use deviation::{CheckedFootprint, DeviationError, DeviationReport, LandDeviation, LandPatternDeviationCheck, check_authoring_item, deviation};
 
-/// The edition whose equations and goal tables this calculator implements.
-pub const STANDARD_EDITION: &str = "IPC-7351 (February 2005)";
+/// The edition of the goal tables for every family, and of the chip equations.
+pub const GOALS_EDITION: &str = "IPC-7351 (February 2005)";
+/// The edition of the gull-wing equations.
+const GULL_WING_EDITION: &str = "IPC-7351B";
 
 /// Nominal chip body length from which IPC-7351 Table 3-5 applies instead of Table 3-6:
 /// the 1608 metric (0603 inch) size.
@@ -56,6 +61,17 @@ pub enum PackageFamily {
     Chip,
     /// Flat ribbon L and gull-wing leads in two rows, such as SOIC and SOP.
     GullWing,
+}
+
+impl PackageFamily {
+    /// The edition whose land equations [`calculate()`] uses for this family. The fillet goals
+    /// name their own edition in [`FilletGoals::edition`].
+    pub fn standard_edition(self) -> &'static str {
+        match self {
+            Self::Chip => GOALS_EDITION,
+            Self::GullWing => GULL_WING_EDITION,
+        }
+    }
 }
 
 /// Inclusive minimum and maximum of one component dimension from its data sheet.
@@ -109,6 +125,8 @@ pub struct LandPatternInput {
 /// Solder fillet goals and courtyard excess taken from the IPC-7351 table for the input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct FilletGoals {
+    /// Edition the table belongs to, which can differ from the edition of the equations.
+    pub edition: &'static str,
     /// Number of the table the goals come from, such as `3-5`.
     pub table: &'static str,
     pub toe_nm: i64,
@@ -164,10 +182,19 @@ pub fn calculate(input: &LandPatternInput) -> Result<LandPattern, String> {
     let process = |component: f64| (component * component + fabrication * fabrication + placement * placement).sqrt();
     let length_tolerance = lead_span.tolerance() as f64;
     let terminal_tolerance = terminal_length.tolerance() as f64;
-    // Section 3.1.1: the worst-case tolerance of the inner span is replaced by its RMS value,
-    // which is added to its minimum to give the realistic maximum used for Gmin.
+    // The worst-case tolerance of the inner span is replaced by its RMS value to give the
+    // realistic maximum used for Gmin.
     let inner_span_tolerance = (length_tolerance * length_tolerance + 2. * terminal_tolerance * terminal_tolerance).sqrt();
-    let inner_span_max = inner_span_min_nm as f64 + inner_span_tolerance;
+    let inner_span_max = match input.family {
+        // IPC-7351 (2005) section 3.1.1 adds the RMS tolerance to the minimum.
+        PackageFamily::Chip => inner_span_min_nm as f64 + inner_span_tolerance,
+        // IPC-7351B takes half of the difference between both tolerances off the maximum.
+        PackageFamily::GullWing => {
+            let worst_case_max = (lead_span.max_nm - 2 * terminal_length.min_nm) as f64;
+            let worst_case_tolerance = worst_case_max - inner_span_min_nm as f64;
+            worst_case_max - (worst_case_tolerance - inner_span_tolerance) / 2.
+        }
+    };
     // Section 3.1.5: Zmax, Gmin and Xmax.
     let outer = lead_span.min_nm as f64 + 2. * goals.toe_nm as f64 + process(length_tolerance);
     let inner = inner_span_max - 2. * goals.heel_nm as f64 - process(inner_span_tolerance);
@@ -249,6 +276,7 @@ fn goals(input: &LandPatternInput, inner_span_min_nm: i64) -> Result<FilletGoals
     let courtyard = level(500_000, 250_000, 100_000);
     Ok(match input.family {
         PackageFamily::Chip if input.nominal_length_nm.is_some_and(|length| length >= CHIP_TABLE_3_5_MIN_LENGTH_NM) => FilletGoals {
+            edition: GOALS_EDITION,
             table: "3-5",
             toe_nm: level(550_000, 350_000, 150_000),
             heel_nm: -50_000,
@@ -256,6 +284,7 @@ fn goals(input: &LandPatternInput, inner_span_min_nm: i64) -> Result<FilletGoals
             courtyard_excess_nm: courtyard,
         },
         PackageFamily::Chip => FilletGoals {
+            edition: GOALS_EDITION,
             table: "3-6",
             toe_nm: level(200_000, 100_000, 0),
             heel_nm: -50_000,
@@ -271,6 +300,7 @@ fn goals(input: &LandPatternInput, inner_span_min_nm: i64) -> Result<FilletGoals
                 false
             };
             FilletGoals {
+                edition: GOALS_EDITION,
                 table: if wide_pitch { "3-2" } else { "3-3" },
                 toe_nm: level(550_000, 350_000, 150_000),
                 heel_nm: if short_heel { level(250_000, 150_000, 50_000) } else { level(450_000, 350_000, 250_000) },

@@ -130,7 +130,7 @@ The starter NPN symbol uses 1 Base, 2 Emitter and 3 Collector, matching
 
 The engine can compute surface-mount lands from a component's data sheet limits
 (`board::land_pattern::calculate`). It implements the land pattern equations of
-IPC-7351 (February 2005), section 3.1.5:
+IPC-7351, section 3.1.5:
 
 - `Zmax = Lmin + 2·JT + √(CL² + F² + P²)`, across the outer land ends;
 - `Gmin = Smax − 2·JH − √(CS² + F² + P²)`, between the inner land ends;
@@ -139,9 +139,24 @@ IPC-7351 (February 2005), section 3.1.5:
 `L` is the terminal-to-terminal length or lead span, `T` the terminal length and
 `W` the terminal width, each given as a minimum and maximum. `C` is the
 difference between those limits, `F` the land fabrication tolerance and `P` the
-placement accuracy. As in section 3.1.1, `Smin = Lmin − 2·Tmax`, and the inner
-span tolerance is its RMS value `CS = √(CL² + 2·CT²)`, added to `Smin` to give
-`Smax`. Results are whole nanometers before the standard's round-off.
+placement accuracy. `Smin = Lmin − 2·Tmax`, and the inner span tolerance is its
+RMS value `CS = √(CL² + 2·CT²)`. `Smax` depends on the family:
+
+| Family | Equations | `Smax` |
+|---|---|---|
+| `chip` | IPC-7351 (February 2005) | `Smin + CS` |
+| `gull_wing` | IPC-7351B | `(Lmax − 2·Tmin) − ((Lmax − 2·Tmin − Smin) − CS) / 2` |
+
+The IPC-7351B value centers the RMS tolerance between the worst-case limits, so
+gull-wing lands end closer to the heel than with the 2005 equations. For a SOIC with
+a 5.80 to 6.20 mm span and 0.40 to 1.27 mm feet at level B, `F` = 0.1 mm and `P` =
+0.05 mm, the lands are 1.97 mm long instead of 2.18 mm; the outer ends and the land
+width are the same. The calculator takes the goal tables below from the February 2005
+edition for both families. IPC-7351B changed goals for chips, so chips stay entirely on
+the 2005 edition. Results are whole nanometers before the standard's round-off.
+
+A footprint generated with the earlier 2005 gull-wing equations keeps its pads, and
+the deviation check may report a difference. Generate it again to get the new lands.
 
 | Family | Toe, heel and side goals | Lands |
 |---|---|---|
@@ -172,8 +187,8 @@ a missing or out-of-range chip `nominal_length_nm`, inputs that carry the other
 family's fields, terminals that meet inside the body, opposite lands that would meet after nanometer rounding,
 and lands that exceed the native footprint's size or coordinate limits. The
 actual gap between rounded opposite lands can differ from the reported
-`Gmin` equation value. Tools following the later B or C revisions of IPC-7351
-may give different values.
+`Gmin` equation value. Tools that follow another revision of IPC-7351, or
+manufacturers' own land patterns, may give different values.
 
 `board::land_pattern::deviation` compares an existing footprint with a
 previously computed land pattern. It matches pads by number and reports the
@@ -200,7 +215,8 @@ The shared read-only `library.check_land_pattern_deviation` command exposes
 the same calculation and deviation comparison to automation and the Footprint
 Editor. Supply either a captured footprint authoring `item` or a loaded
 `library`, `definition` and `definition_revision`, together with `input` and
-an optional non-negative `tolerance_nm`. It returns `standard_edition`,
+an optional non-negative `tolerance_nm`. It returns `standard_edition`
+(the edition of the equations; `pattern.goals.edition` names that of the goal table),
 `footprint`, `pattern`, `report`, `largest_deviation_nm`, optional
 `within_tolerance` and `saved: false`, without requiring an open project or
 changing any document or history, including in read-only sessions and live or
@@ -249,7 +265,7 @@ values before round-off:
   Gull-wing drafts also get a pin 1 bar, the width of land 1 and the same
   distance beyond its outer end along the row.
 
-The source summary records the edition, table and density level, and the preset with
+The source summary records the editions, table and density level, and the preset with
 its data sheet when one was used. The Footprint Editor dialog is not available yet.
 
 ### Package presets
@@ -320,7 +336,7 @@ and `body_length`, so leave `body_length` out of `footprint`:
 
 SOIC foot lengths have wide limits, and the standard's equations turn them into long
 lands. At density level B with the tolerances above, the `soic-14` lands reach about
-0.65 mm further under the body on each side than TI's example board layout; the outer
+0.44 mm further under the body on each side than TI's example board layout; the outer
 ends and the land width agree within 0.05 mm.
 
 Presets for packages with an exposed pad and for SOT-23 with 3 or 5 pins are not
