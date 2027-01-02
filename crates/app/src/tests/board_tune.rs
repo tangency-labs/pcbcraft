@@ -134,6 +134,23 @@ fn seven_picks_the_track_under_the_pointer_at_the_press() {
     assert_eq!(on(&h).0, [near], "not {far}");
 }
 
+/// Pressed with the pointer outside the canvas, 7 only arms the tool, also when the pointer reaches
+/// a track in the same frame.
+#[test]
+fn seven_outside_the_canvas_picks_no_track() {
+    let (mut h, near, _) = two_tracks();
+    let track = at(&h, p(4_000_000, 0));
+    h.hover_at(egui::pos2(track.x, 2.));
+    h.run();
+    let press = egui::Event::Key { key: Key::Num7, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([press, egui::Event::PointerMoved(track)]);
+    h.run_steps(4);
+    assert!(armed(&h) && on(&h).0.is_empty(), "{:?}", on(&h).0);
+    h.key_up(Key::Num7);
+    click_canvas_at(&mut h, track);
+    assert_eq!(on(&h).0, [near], "a click there still picks it");
+}
+
 /// The selected track is the target, also with the pointer over another one. Two unrelated tracks
 /// do not say which to tune, so the tool waits for a pick.
 #[test]
