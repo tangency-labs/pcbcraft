@@ -657,6 +657,7 @@ enum ParamKind {
     FindingLimit,
     /// An earlier design-check report's fingerprint, 32 lowercase hex digits.
     FindingFingerprint,
+    LiveChecks,
     /// An earlier design-check report's `next` cursor, passed back unchanged.
     FindingCursor,
     BoardRules,
@@ -1363,6 +1364,16 @@ impl ParamKind {
             Self::FindingNets => json!({"type":"array","items":board::drc::net_schema()}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
+            Self::LiveChecks => json!({
+                "type":"object", "additionalProperties":false,
+                "properties":{
+                    "clearance":{"type":"boolean"}, "outline":{"type":"boolean"}, "courtyards":{"type":"boolean"},
+                    "silkscreen":{"type":"boolean"}, "holes":{"type":"boolean"}
+                },
+                "anyOf":(["clearance", "outline", "courtyards", "silkscreen", "holes"].map(|key| {
+                    json!({"required":[key], "properties":{(key):{"const":true}}})
+                }))
+            }),
             Self::FindingFingerprint => json!({"type":"string","pattern":"^[0-9a-f]{32}$"}),
             Self::FindingCursor => json!({"type":"string","pattern":"^[A-Za-z0-9_-]+$","maxLength":board::drc::MAX_CURSOR_LEN}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
@@ -2536,6 +2547,7 @@ impl ParamKind {
             }
             Self::FindingLimit if value.as_u64().is_some_and(|n| (1..=board::drc::MAX_LISTED as u64).contains(&n)) => Ok(()),
             Self::FindingLimit => Err("must be an integer page size from 1 to 1000"),
+            Self::LiveChecks => board::drc::LiveChecks::parse(value).map(drop),
             Self::FindingFingerprint if value.as_str().and_then(board::drc::Fingerprint::parse).is_some() => Ok(()),
             Self::FindingFingerprint => Err("must be the 32 lowercase hex digits of an earlier report's fingerprint"),
             Self::FindingCursor if value.as_str().and_then(board::drc::Cursor::parse).is_some() => Ok(()),
@@ -8337,6 +8349,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
+            Param {
+                name: "live_checks",
+                required: false,
+                summary: "Only run the named live groups set to true (at least one). Omit for a full design check.",
+                kind: ParamKind::LiveChecks,
+            },
             Param {
                 name: "severities",
                 required: false,

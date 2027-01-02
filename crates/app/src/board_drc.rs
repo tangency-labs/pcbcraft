@@ -7,7 +7,7 @@ use pcbcraft_engine::{
     board::{
         clipboard::BoardSelection,
         definition::GraphicPurpose,
-        drc::{CheckSource, Cursor, FINDING_KINDS, Filter, Kind, Report, Severity, Violation},
+        drc::{CheckSource, Cursor, FINDING_KINDS, Filter, Kind, LiveChecks, Report, Severity, Violation},
         matching_groups::Member,
         rules::ParallelRun,
         setup::{Layer, LayerPurpose, Side},
@@ -25,6 +25,10 @@ const NARROW_PANE_HINT: &str = "Narrow view: collapse or move panels to frame th
 /// Passes that keep a chosen row in view: the panels beside the card settle first, then the
 /// card and the list each scroll once.
 const REVEAL_FRAMES: u8 = 5;
+
+/// Maximum automatic retries for a live check at the same board revision after retryable
+/// worker-scheduling failures (such as temporary worker-capacity contention).
+const MAX_LIVE_RETRIES: u8 = 8;
 
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
@@ -251,14 +255,24 @@ pub(super) struct Drc {
     /// neighboring docked panels settle after focusing its objects.
     reveal_waiver: u8,
     queue: jobs::Queue,
+    #[cfg(test)]
+    pause_queue: bool,
     generation: u64,
     waiting: bool,
+    live: bool,
+    selected: LiveChecks,
+    attempted_live: Option<(BoardTarget, u64, u64)>,
+    live_retries: u8,
+    /// Polls remaining before retrying the current revision after a retryable scheduling failure.
+    live_retry_wait: Option<u16>,
+    /// Finding filters applied to live requests; edits to the draft wait for Apply filters.
+    live_filter: Filter,
     notice: Option<String>,
     hidden_layers_hint: Option<String>,
     hidden_layers_synced: Option<BTreeSet<String>>,
     deferred_frame_hint: bool,
-    /// The cursor trail of the outstanding request, kept with its result when it completes.
-    requested: Vec<Cursor>,
+    /// `None` for a fresh check; navigation carries a trail, even when returning to page one.
+    requested_page: Option<Vec<Cursor>>,
 }
 
 impl Default for Drc {
@@ -291,13 +305,21 @@ impl Default for Drc {
             waiver: None,
             reveal_waiver: 0,
             queue: Default::default(),
+            #[cfg(test)]
+            pause_queue: false,
             generation: 0,
             waiting: false,
+            live: false,
+            selected: LiveChecks::ALL,
+            attempted_live: None,
+            live_retries: 0,
+            live_retry_wait: None,
+            live_filter: Filter::default(),
             notice: None,
             hidden_layers_hint: None,
             hidden_layers_synced: None,
             deferred_frame_hint: false,
-            requested: Vec::new(),
+            requested_page: None,
         }
     }
 }
@@ -586,7 +608,7 @@ impl Drc {
 
     /// Only the active board dispatches shortcuts, outside popups and text entry.
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context, keymap: &crate::keymap::Keymap) {
-        if !self.open || self.collapsed || self.waiting || self.destination.is_some() {
+        if !self.open || self.collapsed || self.pending() || self.destination.is_some() {
             return;
         }
         let Some(ran) = &self.result else { return };
@@ -628,9 +650,68 @@ impl Drc {
         self.shortcuts(ctx, keymap);
     }
 
-    /// Capture read-only checker work for the first page without preparing geometry on the
-    /// interactive path.
+    /// Identify one board state for live-check deduplication across edits and project reopens.
+    fn live_key(session: &pcbcraft_engine::Session, board: BoardTarget) -> (BoardTarget, u64, u64) {
+        (board, session.history_root_revision(), session.revision())
+    }
+
+    /// Drop live-attempt deduplication and any scheduled retry backoff.
+    fn clear_live_attempt(&mut self) {
+        self.attempted_live = None;
+        self.live_retries = 0;
+        self.live_retry_wait = None;
+    }
+
+    /// Record an attempt for the current board state, resetting retry counts when the target
+    /// board, project opening or revision changed.
+    fn begin_live_attempt(&mut self, session: &pcbcraft_engine::Session, board: BoardTarget) {
+        let key = Self::live_key(session, board);
+        if self.attempted_live != Some(key) {
+            self.live_retries = 0;
+        }
+        self.attempted_live = Some(key);
+        self.live_retry_wait = None;
+    }
+
+    /// Run a full design check from the first page without preparing geometry on the interactive
+    /// path, disabling live monitoring if it was active.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
+        self.configure_live(false, self.selected);
+        self.start_check(session, target)
+    }
+
+    /// Refresh the DRC card after an automatic waiver edit without changing live-check mode.
+    /// Keeps live monitoring and its applied filter when enabled, or runs a full check otherwise.
+    pub(super) fn refresh(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
+        if !self.live {
+            return self.start_check(session, target);
+        }
+        self.destination = None;
+        self.reveal = None;
+        self.restoring = false;
+        self.bookmark = None;
+        self.result = None;
+        if self.fold_board != Some(target) || self.opening != session.history_root_revision() {
+            self.folded.clear();
+            self.fold_board = Some(target);
+        }
+        self.opening = session.history_root_revision();
+        if self.selected.any() {
+            self.begin_live_attempt(session, target);
+            self.request(session, target, None, self.live_filter.clone())?;
+        } else {
+            self.abort();
+            self.clear_live_attempt();
+            self.clear_focus_hints();
+        }
+        self.open = true;
+        self.collapsed = false;
+        Ok(())
+    }
+
+    /// Capture read-only full checker work for the first page without preparing geometry on the
+    /// interactive path.
+    fn start_check(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
         self.destination = None;
         self.reveal = None;
         if !self.valid_net() {
@@ -649,7 +730,10 @@ impl Drc {
             bookmark.preferred = None;
             bookmark.fallback = None;
         }
-        self.request(session, target, Vec::new(), filter)
+        self.request(session, target, None, filter)?;
+        self.open = true;
+        self.collapsed = false;
+        Ok(())
     }
 
     /// List another page of the displayed result by running the same check job after the last
@@ -666,7 +750,7 @@ impl Drc {
             self.restoring = false;
             return Err(OUT_OF_DATE.into());
         };
-        let result = self.request(session, target, trail, ran.report.review.filter.clone());
+        let result = self.request(session, target, Some(trail), ran.report.review.filter.clone());
         if result.is_err() {
             self.destination = None;
             self.reveal = None;
@@ -675,20 +759,21 @@ impl Drc {
         result
     }
 
-    /// Queue a check of `target` listing the page after the last cursor of `trail`, replacing
-    /// any outstanding request for this view. The displayed result stays until the new one
-    /// completes.
-    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>, filter: Filter) -> Result<(), String> {
+    /// Queue a fresh check (`None`) or navigate after the last cursor in a page trail,
+    /// superseding pending work and backoff. Keep the displayed page until success.
+    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, page: Option<Vec<Cursor>>, filter: Filter) -> Result<(), String> {
         let mut params = serde_json::json!({"board":target.board,"severities":filter.severities,"kinds":filter.kinds,"nets":filter.nets});
         #[cfg(test)]
         if let Some(limit) = self.page_limit {
             params["limit"] = serde_json::json!(limit);
         }
-        if let Some(after) = trail.last() {
+        if let Some(after) = page.as_ref().and_then(|trail| trail.last()) {
             params["after"] = serde_json::to_value(after).map_err(|e| e.to_string())?;
         }
-        let job = session.design_check_job(&params).map_err(|e| e.to_string())?;
-        self.requested = trail;
+        let job = if self.live { session.live_design_check_job(&params, self.selected) } else { session.design_check_job(&params) }
+            .map_err(|e| e.to_string())?;
+        self.requested_page = page;
+        self.live_retry_wait = None;
         self.generation = self.generation.wrapping_add(1);
         self.queue.submit(jobs::Request { id: self.generation, job });
         self.waiting = true;
@@ -697,15 +782,74 @@ impl Drc {
         self.waiver = None;
         self.reveal_waiver = 0;
         self.clear_focus_hints();
-        self.open = true;
-        self.collapsed = false;
         Ok(())
+    }
+
+    /// A mode or selection change retires both the old job and its visible page.
+    fn configure_live(&mut self, enabled: bool, selected: LiveChecks) -> bool {
+        if (self.live, self.selected) == (enabled, selected) {
+            return false;
+        }
+        let deferred = self.deferred_frame_hint;
+        self.abort();
+        if enabled && !self.live {
+            self.apply_live_filter();
+        }
+        self.live = enabled;
+        self.selected = selected;
+        self.clear_live_attempt();
+        self.result = None;
+        self.notice = None;
+        self.focus = None;
+        self.destination = None;
+        self.restoring = false;
+        self.waiver = None;
+        self.reveal_waiver = 0;
+        self.clear_focus_hints();
+        deferred
+    }
+
+    /// Use the drafted filters for the next live request and ask for one at this revision.
+    fn apply_live_filter(&mut self) {
+        if !self.valid_net() {
+            self.net.clear();
+        }
+        self.live_filter = self.criteria();
+        self.clear_live_attempt();
+    }
+
+    /// Apply the drafted filters without leaving live monitoring; otherwise rerun the full check.
+    fn apply_filters(&mut self) -> Action {
+        self.reveal = None;
+        if self.live {
+            self.apply_live_filter();
+            // The refresh drops the focused finding, so its waiting camera frame goes too.
+            if std::mem::take(&mut self.deferred_frame_hint) { Action::Cancel { cancel_deferred_frame: true } } else { Action::None }
+        } else {
+            Action::Rerun
+        }
     }
 
     /// Invalidate this view's generation before signaling cooperative worker cancellation.
     /// Returns true when cancellation dropped a DRC-owned deferred camera frame that the owning
     /// camera must cancel.
     pub(super) fn cancel(&mut self) -> bool {
+        if self.live { self.configure_live(false, self.selected) } else { self.abort() }
+    }
+
+    /// Input cancellation (a dropped gesture or a window losing focus, which repeats every frame
+    /// while it is unfocused) stops a manual check but leaves live monitoring alone: a live check
+    /// is read-only, is discarded by [`Self::poll`] when the revision changes, and so keeps
+    /// running until it publishes its markers. Returns true when the owning camera must cancel a
+    /// DRC-owned deferred frame.
+    pub(super) fn interrupt(&mut self) -> bool {
+        if self.live { false } else { self.abort() }
+    }
+
+    /// Stop pending work without disabling live checks or clearing completed markers. A live
+    /// check is requested again only after the revision, the board or the selection changes.
+    pub(super) fn abort(&mut self) -> bool {
+        self.live_retry_wait = None;
         if self.waiting {
             self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
@@ -723,6 +867,8 @@ impl Drc {
     }
 
     /// Poll without blocking; only a current request for this view/board can publish a report.
+    /// Schedules live checks once per board state and drives bounded backoff retries after
+    /// retryable worker-scheduling failures.
     pub(super) fn poll(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>) -> bool {
         let obsolete = self.result.as_ref().is_some_and(|ran| !ran.current(session, target));
         if obsolete {
@@ -737,8 +883,51 @@ impl Drc {
         }
         let discard = self.waiting && !self.queue.current(session, target);
         if discard {
-            let _ = self.cancel();
+            self.abort();
             self.notice = Some("Board changed; check discarded".into());
+        }
+        if discard || (obsolete && !self.waiting) {
+            self.clear_live_attempt();
+        }
+        let live_ready = self.open && self.live && self.selected.any() && !self.waiting;
+        if let Some(board) = target.filter(|_| live_ready) {
+            let key = Self::live_key(session, board);
+            let retry_due = if self.attempted_live == Some(key) {
+                match self.live_retry_wait {
+                    Some(wait) if wait > 1 => {
+                        self.live_retry_wait = Some(wait - 1);
+                        false
+                    }
+                    Some(_) => {
+                        self.live_retry_wait = None;
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                self.live_retries = 0;
+                self.live_retry_wait = None;
+                true
+            };
+            if retry_due {
+                self.attempted_live = Some(key);
+                if self.fold_board != Some(board) || self.opening != session.history_root_revision() {
+                    self.folded.clear();
+                    self.fold_board = Some(board);
+                }
+                self.opening = session.history_root_revision();
+                self.destination = None;
+                self.restoring = false;
+                if let Err(error) = self.request(session, board, None, self.live_filter.clone()) {
+                    self.notice = Some(error);
+                }
+            }
+        } else if !self.open || !self.live || !self.selected.any() || target.is_none() {
+            self.live_retry_wait = None;
+        }
+        #[cfg(test)]
+        if self.pause_queue {
+            return self.queue.busy() || self.live_retry_wait.is_some() || obsolete || discard;
         }
         let completion = self.queue.poll();
         let changed = obsolete || discard || completion.is_some();
@@ -747,25 +936,33 @@ impl Drc {
         {
             self.finish_completion(session, target, completion);
         }
-        self.queue.busy() || changed
+        self.queue.busy() || self.live_retry_wait.is_some() || changed
     }
 
-    /// Apply a terminal completion matching the current generation.
+    /// Apply a terminal completion matching the current generation. Only fresh live checks
+    /// retry scheduling failures. A failed page turn keeps the displayed page and error so a
+    /// first-page refresh cannot replace the user's navigation.
     fn finish_completion(&mut self, session: &pcbcraft_engine::Session, target: Option<BoardTarget>, completion: jobs::Completion) {
         self.waiting = false;
         self.focus = None;
         self.clear_focus_hints();
         let destination = self.destination.take();
+        let page = self.requested_page.take();
         if Some(completion.source.target()) != target || !completion.source.is_current(session) {
             self.restoring = false;
+            self.live_retry_wait = None;
             self.notice = Some("Board changed; check discarded".into());
         } else {
+            let retryable = completion.retryable();
             match completion.report {
                 Ok(Some(report)) if report.stale == Some(true) => {
                     self.restoring = false;
+                    self.live_retry_wait = None;
                     self.notice = Some(OUT_OF_DATE.into());
                 }
                 Ok(Some(report)) => {
+                    self.live_retries = 0;
+                    self.live_retry_wait = None;
                     self.destination = destination.filter(|&index| index < report.total);
                     if self.restoring {
                         self.destination = self.bookmark.as_mut().and_then(|b| b.find(&report));
@@ -782,16 +979,23 @@ impl Drc {
                         }
                     }
                     self.reset_scroll = true;
-                    let trail = std::mem::take(&mut self.requested);
+                    let trail = page.unwrap_or_default();
                     self.result = Some(Ran { generation: completion.id, source: completion.source, report, trail });
                     self.notice = None;
                 }
                 Ok(None) => {
                     self.restoring = false;
+                    self.live_retry_wait = None;
                     self.notice = Some("Check canceled".into());
                 }
                 Err(error) => {
                     self.restoring = false;
+                    if page.is_none() && self.open && self.live && self.selected.any() && retryable && self.live_retries < MAX_LIVE_RETRIES {
+                        self.live_retries += 1;
+                        self.live_retry_wait = Some(1u16 << (self.live_retries - 1));
+                    } else {
+                        self.live_retry_wait = None;
+                    }
                     self.notice = Some(error);
                 }
             }
@@ -929,16 +1133,38 @@ impl Drc {
         self.result.as_ref().map(|ran| &ran.report)
     }
 
-    /// Whether Escape should cancel an outstanding check in the focused view.
+    /// Whether live monitoring is enabled on this card, for tests.
+    #[cfg(test)]
+    pub(super) fn live_enabled(&self) -> bool {
+        self.live
+    }
+
+    /// Selected live check groups on this card, for tests.
+    #[cfg(test)]
+    pub(super) fn live_selection(&self) -> LiveChecks {
+        self.selected
+    }
+
+    /// Whether Escape should cancel an outstanding check or pending live retry in the focused view.
     pub(super) fn pending(&self) -> bool {
-        self.waiting
+        self.waiting || self.live_retry_wait.is_some()
+    }
+
+    /// A live report covers only the selected groups, so its verdict never reads as the board's.
+    fn verdict(report: &Report) -> &'static str {
+        match (report.review.partial(), report.review.overall.passed) {
+            (false, true) => "Clean",
+            (false, false) => "Not passed",
+            (true, true) => "Live checks clean",
+            (true, false) => "Live checks not passed",
+        }
     }
 
     /// Format the current report's verdict, incomplete indicator, filtered match count and overall
     /// totals consistently for both the card toolbar and closed-card status-bar summaries.
     fn report_summary(report: &Report) -> String {
         let overall = &report.review.overall;
-        let status = if overall.passed { "Clean" } else { "Not passed" };
+        let status = Self::verdict(report);
         let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
         format!(
             "{status}{incomplete} · {} matches · {} total · {} errors · {} warnings",
@@ -950,7 +1176,7 @@ impl Drc {
     /// to most compact so the card picks the richest single-line fit and wraps without elision.
     fn report_summary_candidates(prefix: Option<&str>, report: &Report) -> Vec<String> {
         let overall = &report.review.overall;
-        let status = if overall.passed { "Clean" } else { "Not passed" };
+        let status = Self::verdict(report);
         let incomplete = if overall.warnings > 0 { " · incomplete" } else { "" };
         let head = match prefix {
             Some(prefix) => format!("{prefix} · {status}{incomplete}"),
@@ -1020,6 +1246,8 @@ impl Drc {
                     count => format!(", {count} waived"),
                 };
                 let status = match ran.report.review.overall.total {
+                    0 if self.live => format!("Live DRC: no selected findings{waived}"),
+                    total if self.live => format!("Live DRC: {total} selected findings{waived}"),
                     0 => format!("DRC clean{waived}"),
                     1 => format!("DRC 1 issue{waived}"),
                     total => format!("DRC {total} issues{waived}"),
@@ -1155,25 +1383,44 @@ impl Drc {
                 let body_top = ui.next_widget_position().y;
                 let compact = max_body < 180.;
                 let short = short || compact;
-                let inline_actions = compact && has_report && !self.waiting;
-                let actions = |ui: &mut Ui, action: &mut Action, close: &mut bool| {
-                    if controls::button(ui, "Run again").clicked() {
+                let inline_actions = compact && has_report && !self.waiting && !self.live;
+                let mut live = self.live;
+                let caption = if self.live { "Run full check" } else { "Run again" };
+                let actions = |ui: &mut Ui, action: &mut Action, close: &mut bool, live: &mut bool| {
+                    if controls::button(ui, caption).clicked() {
                         *action = Action::Rerun;
                     }
                     if controls::button(ui, "Close").clicked() {
                         *close = true;
                     }
+                    controls::checkbox(ui, live, "Live checks");
                 };
+                let mut selected = self.selected;
                 if !inline_actions {
+                    // Share the action row with the monitor toggle, wrapping only when the controls
+                    // cannot fit, so the first finding stays reachable in short panes.
                     ui.horizontal_wrapped(|ui| {
-                        if self.waiting && controls::button(ui, "Cancel check").clicked() {
+                        if self.pending() && controls::button(ui, "Cancel check").clicked() {
                             cancel_deferred_frame |= self.cancel();
+                            live = self.live;
                         }
-                        actions(ui, &mut action, &mut close);
+                        actions(ui, &mut action, &mut close, &mut live);
                     });
+                    if live {
+                        ui.horizontal_wrapped(|ui| {
+                            controls::checkbox(ui, &mut selected.clearance, "Copper clearance");
+                            controls::checkbox(ui, &mut selected.outline, "Board outline and edges");
+                            controls::checkbox(ui, &mut selected.courtyards, "Courtyard overlap");
+                            controls::checkbox(ui, &mut selected.silkscreen, "Silkscreen");
+                            controls::checkbox(ui, &mut selected.holes, "Hole spacing");
+                        });
+                        let note = if selected.any() { "Other checks run only in a full check." } else { "Select at least one live check." };
+                        ui.label(shell::dim(note));
+                    }
+                    cancel_deferred_frame |= self.configure_live(live, selected);
                 }
                 if self.waiting {
-                    if let Some(progress) = self.queue.progress() {
+                    if let Some(progress) = self.queue.progress_for(self.generation) {
                         ui.label(progress.stage);
                         let fraction = progress.completed as f32 / progress.total.max(1) as f32;
                         pcbcraft_chrome::controls::progress(ui, "drc", fraction);
@@ -1186,7 +1433,7 @@ impl Drc {
                         ui.label(shell::dim("Not run"));
                     }
                     if self.filter_section(ui, "Finding filters", view) {
-                        action = Action::Rerun;
+                        action = self.apply_filters();
                     }
                     return;
                 };
@@ -1197,7 +1444,7 @@ impl Drc {
                 // Keep the first row reachable even when a split pane only has room for
                 // the summary and navigation. The card itself scrolls to the controls.
                 if !short && self.filter_section(ui, &header, view) {
-                    action = Action::Rerun;
+                    action = self.apply_filters();
                 }
                 let Some(ran) = &self.result else { return };
                 let report = &ran.report;
@@ -1240,7 +1487,7 @@ impl Drc {
                     details(ui);
                 }
                 if report.offset > 0 || report.next_offset.is_some() {
-                    let pageable = !self.waiting;
+                    let pageable = !self.pending();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(page_range(report));
                         let previous = pcbcraft_chrome::controls::named_button(
@@ -1273,7 +1520,7 @@ impl Drc {
                         }
                     });
                 }
-                let enabled = !self.waiting && report.total > 0;
+                let enabled = !self.pending() && report.total > 0;
                 let mut scroll_to = None;
                 ui.horizontal_wrapped(|ui| {
                     let previous = controls::enabled_button(ui, enabled, "Previous").on_hover_text("Previous finding");
@@ -1288,9 +1535,9 @@ impl Drc {
                     }
                     let next = controls::enabled_button(ui, enabled, "Next").on_hover_text("Next finding");
                     if inline_actions {
-                        actions(ui, &mut action, &mut close);
+                        actions(ui, &mut action, &mut close, &mut live);
                     }
-                    if !enabled || !matches!(action, Action::None) {
+                    if !enabled || !matches!(action, Action::None) || live != self.live {
                         return;
                     }
                     let back = previous.clicked();
@@ -1329,7 +1576,7 @@ impl Drc {
                 });
                 let stale_reveal = scroll_to.is_none()
                     && self.reveal.is_some_and(|reveal| reveal.awaiting_focus || self.waiting || self.focus != Some(reveal.index));
-                if close || stale_reveal || !matches!(action, Action::None | Action::Focus { .. }) {
+                if close || stale_reveal || live != self.live || !matches!(action, Action::None | Action::Focus { .. }) {
                     self.reveal = None;
                 }
                 // Keep the controls still when a new selection replaces a framing hint.
@@ -1526,9 +1773,11 @@ impl Drc {
                 if short {
                     details(ui);
                     if self.filter_section(ui, &header, view) {
-                        self.reveal = None;
-                        action = Action::Rerun;
+                        action = self.apply_filters();
                     }
+                }
+                if inline_actions {
+                    cancel_deferred_frame |= self.configure_live(live, selected);
                 }
             },
         );
@@ -1882,6 +2131,298 @@ mod tests {
         let selection = finding_selection(&items, board);
         assert_eq!(selection, BoardSelection { tracks: BTreeSet::from([track]), ..Default::default() });
         assert!(finding_selection(&[], board).is_empty());
+    }
+
+    /// An edit invalidates live markers before polling, then refreshes only selected checks.
+    #[test]
+    fn live_markers_follow_selection_and_current_revision() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        let outline = LiveChecks { outline: true, ..Default::default() };
+        let mut view = crate::editor_view::EditorView::default();
+        let drc = &mut view.board.drc;
+        drc.open = true;
+        drc.configure_live(true, outline);
+        let finish = |drc: &mut Drc, session: &Session| {
+            for _ in 0..100 {
+                drc.poll(session, Some(target));
+            }
+            assert!(!drc.pending());
+        };
+        finish(drc, &session);
+        assert_eq!(drc.status(Some(target), &session), "Live DRC: no selected findings");
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        finish(drc, &session);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+        let generation = drc.generation;
+        view.release_input();
+        let drc = &mut view.board.drc;
+        assert!(drc.live);
+        assert_eq!(drc.selected, outline);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+        drc.poll(&session, Some(target));
+        assert_eq!(drc.generation, generation);
+        drc.request(&session, target, None, Filter::default()).unwrap();
+        let requested = drc.generation;
+        view.cancel_gesture();
+        let drc = &mut view.board.drc;
+        assert!(drc.pending());
+        assert!(drc.live);
+        finish(drc, &session);
+        assert_eq!(drc.generation, requested);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+        // An unfocused window cancels gestures every frame; the live check must still finish
+        // with one request for the new revision instead of restarting each frame.
+        let points = [Point { x_nm: 0, y_nm: 1_000_000 }, Point { x_nm: 5_000_000, y_nm: 1_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        assert!(view.board.drc.markers(Some(target), &session).is_empty());
+        let before = view.board.drc.generation;
+        for _ in 0..100 {
+            view.cancel_gesture();
+            view.board.drc.poll(&session, Some(target));
+        }
+        let drc = &mut view.board.drc;
+        assert!(!drc.pending());
+        assert!(drc.live);
+        assert_eq!(drc.generation, before.wrapping_add(1));
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+        session.open_snapshot(session.snapshot().unwrap());
+        assert!(drc.markers(Some(target), &session).is_empty());
+        finish(drc, &session);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+        // Drafted filters wait for Apply, which refreshes the markers without leaving live checks.
+        drc.net = "THIS_NET_DOES_NOT_EXIST".into();
+        drc.poll(&session, Some(target));
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+        assert!(matches!(drc.apply_filters(), Action::None));
+        finish(drc, &session);
+        assert!(drc.live);
+        assert!(drc.markers(Some(target), &session).is_empty());
+        assert_eq!(drc.report().unwrap().review.overall.total, 1);
+        assert!(Drc::report_summary(drc.report().unwrap()).starts_with("Live checks not passed"));
+        drc.net.clear();
+        assert!(matches!(drc.apply_filters(), Action::None));
+        finish(drc, &session);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+        drc.configure_live(true, LiveChecks { outline: false, courtyards: true, ..outline });
+        assert!(drc.markers(Some(target), &session).is_empty());
+        finish(drc, &session);
+        assert_eq!(drc.status(Some(target), &session), "Live DRC: no selected findings");
+        assert!(Drc::report_summary(drc.report().unwrap()).starts_with("Live checks clean"));
+        drc.run(&session, target).unwrap();
+        finish(drc, &session);
+        assert!(!drc.live);
+        assert!(drc.report().unwrap().total > 1);
+    }
+
+    const CAPACITY: &str = "Snapshot worker capacity reached; retry after a running job completes";
+
+    /// Replace the current queued job with a deterministic failure from the same source.
+    fn fail_in_flight(drc: &mut Drc, session: &Session, schedule_failure: Option<jobs::ScheduleFailure>, message: &str) {
+        assert!(drc.waiting);
+        let source = drc.queue.source().unwrap().clone();
+        drc.queue.cancel();
+        while drc.queue.poll().is_some() {}
+        drc.finish_completion(
+            session,
+            Some(source.target()),
+            jobs::Completion { id: drc.generation, source, report: Err(message.into()), schedule_failure, queue_wait_ns: 0, run_ns: 0 },
+        );
+    }
+
+    /// A busy worker must not turn a failed page request into an automatic first-page refresh.
+    #[test]
+    fn live_page_failure_keeps_current_markers_and_allows_manual_retry() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        // Four parallel tracks with a 50 µm gap give three adjacent clearance violations.
+        for row in 0..4 {
+            let y_nm = row * 250_000;
+            let points = [Point { x_nm: 0, y_nm }, Point { x_nm: 5_000_000, y_nm }];
+            session
+                .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":200_000,"points":points,"expected_revision":session.revision()}))
+                .unwrap();
+        }
+        let mut drc = Drc { open: true, page_limit: Some(1), ..Default::default() };
+        drc.configure_live(true, LiveChecks { clearance: true, ..Default::default() });
+        let finish = |drc: &mut Drc| {
+            for _ in 0..100 {
+                if !drc.poll(&session, Some(target)) {
+                    break;
+                }
+            }
+            assert!(!drc.pending());
+        };
+        finish(&mut drc);
+        let first = drc.report().unwrap();
+        assert_eq!(first.total, 3);
+        let mut trail = vec![first.next.clone().unwrap()];
+        drc.turn_page(&session, target, trail.clone()).unwrap();
+        finish(&mut drc);
+        let second = drc.report().unwrap();
+        assert_eq!(second.offset, 1);
+        trail.push(second.next.clone().unwrap());
+        let markers = drc.markers(Some(target), &session);
+        assert_eq!(markers.len(), 1);
+
+        // Next page, then a backwards finding step to page one (an empty cursor trail).
+        for (page, destination) in [(trail.clone(), None), (Vec::new(), Some(0))] {
+            drc.destination = destination;
+            drc.turn_page(&session, target, page).unwrap();
+            let generation = drc.generation;
+            fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+            finish(&mut drc);
+            assert_eq!(drc.generation, generation);
+            assert_eq!(drc.notice.as_deref(), Some(CAPACITY));
+            assert_eq!(drc.destination, None);
+            assert_eq!(drc.report().unwrap().offset, 1);
+            assert_eq!(drc.markers(Some(target), &session), markers);
+        }
+        drc.turn_page(&session, target, trail).unwrap();
+        finish(&mut drc);
+        assert_eq!(drc.report().unwrap().offset, 2);
+        assert_eq!(drc.notice, None);
+        assert!(drc.live);
+    }
+
+    /// Retryable worker-capacity failures schedule a bounded retry for the same board revision
+    /// without permanently suppressing live checks; non-retryable and manual failures do not.
+    #[test]
+    fn live_checks_retry_bounded_after_retryable_scheduling_failure() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        let outline = LiveChecks { outline: true, ..Default::default() };
+
+        let mut drc = Drc { open: true, pause_queue: true, ..Default::default() };
+        drc.configure_live(true, outline);
+
+        // 1. A temporary capacity failure recovers on the same revision once capacity frees up.
+        assert!(drc.poll(&session, Some(target)));
+        let first_gen = drc.generation;
+        fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        assert!(drc.live);
+        assert!(drc.pending());
+        assert_eq!(drc.live_retries, 1);
+        assert_eq!(drc.live_retry_wait, Some(1));
+        assert_eq!(drc.notice.as_deref(), Some(CAPACITY));
+        assert!(drc.result.is_none());
+
+        drc.pause_queue = false;
+        for _ in 0..100 {
+            if !drc.poll(&session, Some(target)) {
+                break;
+            }
+        }
+        assert!(!drc.pending());
+        assert_eq!(drc.generation, first_gen.wrapping_add(1));
+        assert!(drc.result.is_some());
+        assert_eq!(drc.notice, None);
+        assert_eq!(drc.live_retries, 0);
+        assert_eq!(drc.live_retry_wait, None);
+        assert!(!drc.poll(&session, Some(target)));
+
+        // 2. Persistent capacity failures are strictly bounded by MAX_LIVE_RETRIES with backoff.
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        drc.pause_queue = true;
+        assert!(drc.poll(&session, Some(target)));
+        fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        for retry in 1..=MAX_LIVE_RETRIES {
+            let expected_wait = 1u16 << (retry - 1);
+            assert_eq!(drc.live_retries, retry);
+            assert_eq!(drc.live_retry_wait, Some(expected_wait));
+            let before = drc.generation;
+            let mut polls = 0u16;
+            while !drc.waiting {
+                assert!(drc.poll(&session, Some(target)));
+                polls += 1;
+                assert!(polls <= expected_wait);
+            }
+            assert_eq!(polls, expected_wait);
+            assert_eq!(drc.generation, before.wrapping_add(1));
+            fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        }
+        assert!(drc.live);
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retries, MAX_LIVE_RETRIES);
+        assert_eq!(drc.live_retry_wait, None);
+        assert_eq!(drc.notice.as_deref(), Some(CAPACITY));
+        let exhausted_gen = drc.generation;
+        assert!(!drc.poll(&session, Some(target)));
+        assert_eq!(drc.generation, exhausted_gen);
+
+        // A later edit resets retry state and resumes live monitoring.
+        let points = [Point { x_nm: 0, y_nm: 1_000_000 }, Point { x_nm: 5_000_000, y_nm: 1_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        drc.pause_queue = false;
+        for _ in 0..100 {
+            if !drc.poll(&session, Some(target)) {
+                break;
+            }
+        }
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retries, 0);
+        assert_eq!(drc.live_retry_wait, None);
+        assert_eq!(drc.markers(Some(target), &session).len(), 1);
+
+        // 3. Non-retryable failures keep the attempt marker and never auto-retry.
+        let points = [Point { x_nm: 0, y_nm: 2_000_000 }, Point { x_nm: 5_000_000, y_nm: 2_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        drc.pause_queue = true;
+        assert!(drc.poll(&session, Some(target)));
+        let non_retry_gen = drc.generation;
+        fail_in_flight(&mut drc, &session, None, "Snapshot worker stopped before completing");
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retries, 0);
+        assert_eq!(drc.live_retry_wait, None);
+        assert_eq!(drc.notice.as_deref(), Some("Snapshot worker stopped before completing"));
+        assert!(!drc.poll(&session, Some(target)));
+        assert_eq!(drc.generation, non_retry_gen);
+
+        // 4. Canceling while waiting on a scheduled retry stops live monitoring cleanly.
+        let points = [Point { x_nm: 0, y_nm: 3_000_000 }, Point { x_nm: 5_000_000, y_nm: 3_000_000 }];
+        session
+            .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":points,"expected_revision":session.revision()}))
+            .unwrap();
+        assert!(drc.poll(&session, Some(target)));
+        fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        assert!(drc.pending());
+        drc.cancel();
+        assert!(!drc.live);
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retry_wait, None);
+        assert!(!drc.poll(&session, Some(target)));
+
+        // 5. Manual full checks do not auto-retry even on retryable scheduling failures.
+        drc.run(&session, target).unwrap();
+        let manual_gen = drc.generation;
+        fail_in_flight(&mut drc, &session, Some(jobs::ScheduleFailure::Capacity), CAPACITY);
+        assert!(!drc.live);
+        assert!(!drc.pending());
+        assert_eq!(drc.live_retry_wait, None);
+        assert_eq!(drc.notice.as_deref(), Some(CAPACITY));
+        assert!(!drc.poll(&session, Some(target)));
+        assert_eq!(drc.generation, manual_gen);
     }
 
     /// A circular track is selected like a straight one, and the Tracks filter covers both.

@@ -59,6 +59,8 @@ fn the_distance_is_measured_between_pads_on_the_same_net() {
     let found = findings(&session);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, Kind::DecouplingDistance);
+    let live = session.check_design(&json!({"live_checks":{"courtyards":true}})).unwrap();
+    assert!(live["counts"].get("decoupling_distance").is_none());
     apply(&mut session, EDIT, json!({"ties":[{"capacitor":ids[1],"part":ids[2],"pins":["2"],"max_distance_nm":9_000_000}]})).unwrap();
     assert!(findings(&session).is_empty(), "the tie's own limit applies");
 }

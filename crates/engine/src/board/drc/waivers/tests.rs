@@ -74,6 +74,8 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
     assert_eq!(after["waived"], json!([{"waiver":id,"reason":"Agreed with the fabricator","finding":ring}]));
     crate::board::drc::finding_tests::validate_report(&after);
     assert!(after.get("stale_waivers").is_none());
+    let live = s.check_design(&json!({"live_checks":{"courtyards":true}})).unwrap();
+    assert_eq!(live["stale_waivers"][0]["status"], "not_checked");
 
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let text = String::from_utf8(saved[&crate::persistence::test_board_path(&saved)].clone()).unwrap();

@@ -398,10 +398,12 @@ impl Applied {
     }
 
     /// The covered findings in report order, and the waivers left without one. `incomplete`
-    /// lists the kinds of the check's findings that say part of it could not be done; a waiver
-    /// left without a finding is not checked when one of them leaves its kind unproven
-    /// ([`Kind::leaves_unchecked`]), and resolved otherwise.
-    pub(super) fn finish(mut self, view: BoardView<'_>, incomplete: &[Kind]) -> (Vec<Waived>, Vec<StaleWaiver>) {
+    /// lists the kinds of the check's findings that say part of it could not be done, and
+    /// `partial` marks a live check that skipped unselected rule groups. An unmatched waiver
+    /// without a more specific mismatch becomes [`Stale::ObjectMissing`] if any of its objects
+    /// is gone, [`Stale::NotChecked`] when `partial` is true or an entry in `incomplete` leaves
+    /// its kind unproven ([`Kind::leaves_unchecked`]), and [`Stale::Resolved`] otherwise.
+    pub(super) fn finish(mut self, view: BoardView<'_>, incomplete: &[Kind], partial: bool) -> (Vec<Waived>, Vec<StaleWaiver>) {
         self.waived.sort_by(|a, b| {
             let key = |waived: &Waived| (waived.finding.kind, waived.finding.at.x_nm, waived.finding.at.y_nm, waived.waiver);
             key(a).cmp(&key(b))
@@ -415,7 +417,7 @@ impl Applied {
                 let status = known.unwrap_or_else(|| {
                     if gone() {
                         Stale::ObjectMissing
-                    } else if incomplete.iter().any(|kind| kind.leaves_unchecked(waiver.kind)) {
+                    } else if partial || incomplete.iter().any(|kind| kind.leaves_unchecked(waiver.kind)) {
                         Stale::NotChecked
                     } else {
                         Stale::Resolved

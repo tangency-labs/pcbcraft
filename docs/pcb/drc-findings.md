@@ -12,7 +12,8 @@ and `nets` were omitted. Its `counts` and `total` cover the whole board. Supplyi
 any list selects the [version 2 schema](../schemas/drc-report-v2.schema.json):
 `filter` echoes the criteria, `counts` and `total` describe matches, and `overall`
 reports the board-wide counts and pass status. Send `{"kinds":[]}` to get this
-summary without restricting the results. For saved reports, use v2 when `filter`
+summary without restricting the results. With `live_checks`, both versions, including
+`overall`, cover only the selected groups, so `passed` does not clear the board. For saved reports, use v2 when `filter`
 is present and v1 otherwise. Use the corresponding `#/$defs/report` for the inner
 report returned by a completed check job. Both `violations[]` and
 `waived[].finding` use `#/$defs/finding`. The rule identifier describes a check,

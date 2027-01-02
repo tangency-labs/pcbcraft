@@ -41,10 +41,40 @@ impl CompletedCheck {
     }
 }
 
+/// Check groups available in the board editor's live monitor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiveChecks {
+    pub clearance: bool,
+    pub outline: bool,
+    pub courtyards: bool,
+    pub silkscreen: bool,
+    pub holes: bool,
+}
+
+impl LiveChecks {
+    pub const ALL: Self = Self { clearance: true, outline: true, courtyards: true, silkscreen: true, holes: true };
+
+    /// Parse a `live_checks` selection object, defaulting omitted check groups to `false`.
+    /// Rejects non-object values, unknown fields, invalid field types, and empty selections
+    /// where no check group is enabled.
+    pub(crate) fn parse(value: &Value) -> Result<Self, &'static str> {
+        const INVALID: &str = "must be an object with at least one known live check enabled";
+        let checks: Self = serde_json::from_value(value.clone()).map_err(|_| INVALID)?;
+        (value.is_object() && checks.any()).then_some(checks).ok_or(INVALID)
+    }
+
+    /// An empty selection should never produce a clean report.
+    pub fn any(self) -> bool {
+        self.clearance || self.outline || self.courtyards || self.silkscreen || self.holes
+    }
+}
+
 /// One captured read-only DRC. Dropping it cancels unfinished work without publishing a
 /// partial report. Pair-heavy phases yield after a caller-supplied work budget.
 pub struct CheckJob {
     source: CheckSource,
+    live: Option<LiveChecks>,
     phase: u8,
     lands: Vec<Land>,
     builder: Option<IslandBuilder>,
@@ -67,7 +97,7 @@ pub struct CheckJob {
     mask_openings: Option<silkscreen::Openings>,
     mask_bridge_check: Option<mask_bridge::Check>,
     completed_violations: Option<usize>,
-    /// Footprint drills captured with the footprint batches, only when a hole rule is set.
+    /// Footprint drills captured with the footprint batches, when hole spacing is checked.
     holes: Vec<super::holes::Hole>,
     hole_check: Option<super::holes::HoleCheck>,
     parallel_check: Option<super::parallel::ParallelCheck>,
@@ -91,7 +121,23 @@ impl Session {
         let fill = self.capture_checker_fill(view, &snapshot);
         let mut job = self.design_check_from_capture(view.target, effective, page, snapshot, fill);
         job.found.filter = filter;
+        if let Some(selection) = params.get("live_checks") {
+            job.live = Some(LiveChecks::parse(selection).map_err(|error| CommandError::InvalidParams(error.into()))?);
+            // Live checks use authored copper only. Never dispatch an isolated zone worker.
+            job.zone_worker = None;
+            job.zone_fill = None;
+        }
         Ok(job)
+    }
+
+    /// Run only selected live phases, with the same board, rule, filter and page validation as a full check.
+    pub fn live_design_check_job(&self, params: &Value, checks: LiveChecks) -> Result<CheckJob, CommandError> {
+        let mut params = params.clone();
+        if !params.is_object() && !params.is_null() {
+            return Err(CommandError::InvalidParams("expected an object".into()));
+        }
+        params["live_checks"] = json!(checks);
+        self.design_check_job(&params)
     }
 
     /// Build the report job using the exact suppression decision or slot from capture. `page`
@@ -135,6 +181,7 @@ impl CheckJob {
     ) -> Self {
         Self {
             source,
+            live: None,
             phase: 0,
             lands: Vec::new(),
             builder: None,
@@ -194,6 +241,7 @@ impl CheckJob {
                 target,
                 effective,
             },
+            live: None,
             phase: 0,
             lands: Vec::new(),
             builder: None,
@@ -263,7 +311,7 @@ impl CheckJob {
     /// every checker phase has finished. A filtered report never certifies the whole board
     /// for a fabrication run, even when the filtered total is zero.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 15)
+        (self.phase == 15 && self.live.is_none())
             .then_some(self.completed_violations)
             .flatten()
             .map(|violation_count| CompletedCheck { source: self.source.clone(), violation_count })
@@ -345,18 +393,37 @@ impl CheckJob {
             return false;
         };
         let rules = self.source.effective.values;
+        let full = self.live.is_none();
+        let checks = self.live.unwrap_or(LiveChecks::ALL);
+        let copper = checks.clearance || checks.outline;
+        // Exact-net filters resolve finding addresses against the copper membership.
+        let indexed = self.found.filter.as_ref().is_some_and(|filter| !filter.nets.is_empty());
+        let geometry = copper || checks.holes || indexed;
         match self.phase {
             0 => {
                 let footprints: Vec<_> = view.footprints_batch(&mut self.projection, self.work, budget.min(32)).collect();
-                self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
-                let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
-                for footprint in &footprints {
-                    silk.footprint(view, footprint);
+                if checks.courtyards {
+                    self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
                 }
-                self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
-                self.lands.extend(lands_from_footprints(footprints.into_iter()));
+                if checks.silkscreen {
+                    let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
+                    for footprint in &footprints {
+                        silk.footprint(view, footprint);
+                    }
+                }
+                if checks.holes {
+                    self.holes.extend(footprints.iter().flat_map(super::holes::footprint_holes));
+                }
+                if geometry {
+                    self.lands.extend(lands_from_footprints(footprints.into_iter()));
+                }
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
+                    return false;
+                }
+                if !geometry {
+                    self.phase = 8;
+                    self.work = 0;
                     return false;
                 }
                 let arcs = self
@@ -421,11 +488,15 @@ impl CheckJob {
                     if !self.found.prepare(view, g, budget) {
                         return false;
                     }
-                    self.class_rules = capture_class_rules(view, g, &self.source.effective, &mut self.found);
-                    self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
+                    if copper {
+                        self.class_rules = capture_class_rules(view, g, &self.source.effective, self.live, &mut self.found);
+                    }
+                    if checks.clearance {
+                        self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
+                    }
                 }
             }
-            4 => {
+            4 if full => {
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
                     view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
@@ -482,19 +553,21 @@ impl CheckJob {
                 }
                 self.clearance_walk = None;
             }
-            6 => {
+            6 if full => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 super::push_unrouted(view, view.ratsnest_with_copper(copper), &mut self.found);
             }
-            7 => {
+            7 if checks.outline => {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
                     let outline = self.outline.get_or_insert_with(|| view.outline_edges());
                     BoardView::check_outline(outline, g, self.work..end, rules, self.class_rules.as_ref(), &mut self.found);
-                    match self.keepouts.get_or_insert_with(|| CopperKeepouts::new(view)) {
-                        Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, g, self.work..end, &mut self.found),
-                        Err(message) if self.work == 0 => BoardView::rule_area_error(message.clone(), &mut self.found),
-                        Err(_) => {}
+                    if full {
+                        match self.keepouts.get_or_insert_with(|| CopperKeepouts::new(view)) {
+                            Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, g, self.work..end, &mut self.found),
+                            Err(message) if self.work == 0 => BoardView::rule_area_error(message.clone(), &mut self.found),
+                            Err(_) => {}
+                        }
                     }
                     self.work = end;
                     if end < g.items.len() {
@@ -543,7 +616,7 @@ impl CheckJob {
                     self.mask_openings = Some(silk.into_openings());
                 }
             }
-            10 => {
+            10 if full => {
                 if let Some(g) = &self.geometry {
                     let fill = self.zone_fill.as_deref();
                     if let Some(openings) = self.mask_openings.take() {
@@ -562,7 +635,7 @@ impl CheckJob {
                     self.mask_check = Some(super::mask::SliverCheck::new(openings, &self.source.effective.solder_mask));
                 }
             }
-            11 => {
+            11 if full => {
                 if let Some(check) = &mut self.mask_check
                     && !check.step(budget, &mut self.found)
                 {
@@ -570,7 +643,7 @@ impl CheckJob {
                 }
                 self.mask_check = None;
             }
-            12 => {
+            12 if checks.holes => {
                 if let Some(g) = &self.geometry {
                     let holes = std::mem::take(&mut self.holes);
                     let check =
@@ -581,7 +654,7 @@ impl CheckJob {
                 }
                 self.hole_check = None;
             }
-            13 => {
+            13 if full => {
                 if let Some(g) = &self.geometry {
                     let rules = &self.source.effective.parallel_runs;
                     let check =
@@ -593,7 +666,7 @@ impl CheckJob {
                 self.parallel_check = None;
             }
             14 => {
-                if self.matching_check.is_none() {
+                if full && self.matching_check.is_none() {
                     view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
                     // The captured fill, or its absence, as every earlier phase read it.
                     self.matching_check = view.matching_group_check(self.zone_fill.clone());
@@ -613,17 +686,27 @@ impl CheckJob {
                     let mut found = Findings::with_waivers(page, view);
                     found.filter = self.found.filter.take();
                     let mut replay = Self::start(self.source.clone(), found, None, self.zone_fill.take());
+                    replay.live = self.live;
                     replay.zone_problems = self.zone_problems.take();
                     *self = replay;
                     return false;
                 }
+                self.found.partial = !full;
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = (!report.review.filter.active()).then_some(report.total);
                 self.report = Some(report);
             }
             _ => {}
         }
-        self.phase += 1;
+        self.phase = match self.phase {
+            3 if !full && checks.clearance => 5,
+            3 | 5 if !full && checks.outline => 7,
+            3 | 5 | 7 if !full && checks.courtyards => 8,
+            3 | 5 | 7 | 8 if !full && checks.silkscreen => 9,
+            3 | 5 | 7 | 8 | 9 if !full && checks.holes => 12,
+            3 | 5 | 7 | 8 | 9 | 12 if !full => 14,
+            phase => phase + 1,
+        };
         self.work = 0;
         self.phase == 15
     }
@@ -641,6 +724,53 @@ mod tests {
         persistence::encode_documents,
     };
     use std::sync::Arc;
+
+    /// Live reports cannot authorize a full check, and unselected phases do not emit findings.
+    #[test]
+    fn live_design_runs_selected_phases_and_rejects_empty_selection() {
+        let session = routed_fixture();
+        let params = json!({"board":view(&session).target.board});
+        let revision = session.revision();
+        let none = LiveChecks::default();
+        assert!(session.live_design_check_job(&params, none).is_err());
+        for bits in 1..32 {
+            let checks = LiveChecks {
+                clearance: bits & 1 != 0,
+                outline: bits & 2 != 0,
+                courtyards: bits & 4 != 0,
+                silkscreen: bits & 8 != 0,
+                holes: bits & 16 != 0,
+            };
+            let mut job = session.live_design_check_job(&params, checks).unwrap();
+            assert!(job.browser_zone_request().is_none());
+            assert!((0..1000).any(|_| job.step(1)));
+            assert!(job.completed_source().is_none());
+            let report = job.take_report().unwrap();
+            assert_eq!(report.counts.contains_key(&Kind::NoOutline), checks.outline);
+            assert!(report.counts.keys().all(|kind| match kind {
+                Kind::NoOutline => checks.outline,
+                Kind::Clearance => checks.clearance,
+                Kind::CourtyardOverlap => checks.courtyards,
+                Kind::SilkscreenClearance | Kind::SilkscreenUnavailable => checks.silkscreen,
+                Kind::HoleToHole | Kind::HoleToCopper => checks.holes,
+                _ => false,
+            }));
+            assert_eq!(session.revision(), revision);
+        }
+    }
+
+    /// The second pass of a recovered cursor keeps the live selection instead of widening to a full check.
+    #[test]
+    fn live_design_replay_keeps_the_selected_checks() {
+        let session = routed_fixture();
+        let mut job = session.live_design_check_job(&json!({}), LiveChecks { outline: true, ..Default::default() }).unwrap();
+        job.found.resolved = Some(Cursor((Kind::ZoneNetUnavailable, 0, 0, Vec::new(), 0)));
+        assert!((0..10_000).any(|_| job.step(1)));
+        assert!(job.completed_source().is_none());
+        let report = job.take_report().unwrap();
+        assert!(report.review.partial());
+        assert_eq!(report.counts.keys().copied().collect::<Vec<_>>(), [Kind::NoOutline]);
+    }
 
     /// Every batch size agrees with the complete checker, including request-local provenance.
     /// Pending work and report consumption leave the source bytes and undo revision intact.

@@ -162,7 +162,8 @@ where `counts` and `total` cover the board. Supplying any list, even `"nets":[]`
 selects the [v2 report](../schemas/drc-report-v2.schema.json) for both blocking and
 job results. Its `filter` gives all three lists without duplicates. `overall` gives the board's
 unfiltered `counts`, `total`, `errors`, `warnings` and `passed` (true only at zero
-overall findings). Zero matches does not mean the board is clean. Keep the same filters when paging; start again without a cursor
+overall findings). Zero matches does not mean the board is clean. With `live_checks`, `overall`
+covers only the selected groups. Keep the same filters when paging; start again without a cursor
 when changing them. `counts`, `total` and `fingerprint` cover all matching findings,
 while `violations` lists one page of them in a
 deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)

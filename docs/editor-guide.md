@@ -1652,9 +1652,27 @@ whole report, counted from 0, so the same name means the same finding on every p
 card identifies the checked revision and the status bar summarizes its findings.
 An edit removes the report, its navigation targets and its canvas markers. Choose
 **Run again** to check the new revision.
+
+For automatic updates, turn on **Live checks** in the card and choose copper clearance,
+board outline and edges, courtyard overlap, silkscreen or hole spacing. Hole spacing
+uses the configured hole-to-hole and hole-to-copper limits, and reports overlapping
+drills even when neither is set. The selected checks refresh
+after edits while the card is open. Clearing the selection stops live work and removes
+its markers. Over MCP, pass `live_checks` to `pcb.check_design` with one or more of
+`clearance`, `outline`, `courtyards`, `silkscreen` and `holes` set to `true`. For example,
+`{"live_checks":{"courtyards":true,"holes":true}}` excludes silkscreen. Omit the
+object for a full check. Neither operation edits the board.
+A live result covers only the selected checks, not zone diagnostics, shorts, dimensions
+or unrouted connections, so a clean live result does not pass the board. **Apply
+filters** narrows live findings without stopping live checks. **Run full check** stops monitoring and checks the whole board.
+Canceling a live check or closing the card also stops monitoring. Canceling a canvas
+gesture or switching to another view or window leaves live checks running, so an edit
+made over MCP while the editor is in the background still refreshes the markers.
+
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
-input; closing the card or leaving its view also cancels it. **Run again** keeps
+input; closing the card also cancels it, and leaving its view cancels a manual check
+(live checks keep running, as described above). **Run again** keeps
 only the latest queued request. An edit, rule change or
 project reopening discards obsolete completions. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for

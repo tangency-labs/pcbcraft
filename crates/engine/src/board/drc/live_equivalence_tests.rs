@@ -620,6 +620,71 @@ fn comparator_fails_on_every_kind_of_difference() {
     }
 }
 
+#[test]
+fn live_selection_matches_placement_and_command_before_paging() {
+    let mut session = rich_board_fixture(2);
+    let silk = layer_id(&session, LayerPurpose::Silkscreen, Side::Front);
+    let part = view(&session).footprints().nth(1).unwrap().id;
+    let pad = view(&session).footprints().next().unwrap().pads[0].center;
+    apply_cmd(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":part,"x_nm":500_000,"y_nm":1_500_000,"rotation":0,"side":"front"}));
+    apply_cmd(&mut session, ADD_DRAWING, json!({"layer":silk,"points":[pad,point(pad.x_nm,pad.y_nm+200_000)],"closed":false,"stroke_nm":100_000}));
+    let rules = json!({"hole_to_hole_nm":3 * MM,"hole_to_copper_nm":MM});
+    let expected = placement_all_findings(&PlacementCheck::new(capture(&session, &rules)).unwrap());
+    for kind in [Kind::SilkscreenClearance, Kind::CourtyardOverlap, Kind::HoleToHole] {
+        assert!(expected.iter().any(|v| v.kind == kind), "missing {kind:?}");
+    }
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    for silkscreen in [true, false] {
+        let checks = super::LiveChecks { silkscreen, holes: true, courtyards: true, ..Default::default() };
+        let selected: Vec<_> =
+            expected.iter().filter(|v| silkscreen || !matches!(v.kind, Kind::SilkscreenClearance | Kind::SilkscreenUnavailable)).collect();
+        for limit in [1, MAX_LISTED] {
+            let mut params = rules.clone();
+            params["limit"] = json!(limit);
+            let mut job = session.live_design_check_job(&params, checks).unwrap();
+            assert!((0..50_000).any(|_| job.step(1)));
+            let report = job.take_report().unwrap();
+            assert_eq!(report.total, selected.len());
+            assert_eq!(json!(report.violations), json!(selected.iter().take(limit).collect::<Vec<_>>()));
+            params["live_checks"] = json!(checks);
+            let response = session.execute(crate::CHECK_DESIGN, &params).unwrap();
+            assert_eq!(response["design_check"], json!(report));
+            assert_eq!(response["revision"], json!(revision));
+        }
+    }
+    // Review filters select the same findings whether or not the other groups ran, even when no
+    // selected group needs the copper that resolves net names.
+    let geometry = super::super::clearance::BoardGeometry::new(view(&session));
+    let names: BTreeSet<_> = geometry.items.iter().filter_map(|item| item.net.clone()).collect();
+    assert!(!names.is_empty());
+    let mut matched = 0;
+    for (group, kinds) in [
+        ("holes", json!(["hole_to_hole", "hole_to_copper"])),
+        ("silkscreen", json!(["silkscreen_clearance", "silkscreen_unavailable"])),
+        ("courtyards", json!(["courtyard_overlap"])),
+    ] {
+        for nets in [json!([]), json!(names), json!(["THIS_NET_DOES_NOT_EXIST"])] {
+            let mut params = rules.clone();
+            params["kinds"] = kinds.clone();
+            params["nets"] = nets;
+            let full = session.check_design(&params).unwrap();
+            params["live_checks"] = json!({(group):true});
+            let live = session.check_design(&params).unwrap();
+            for field in ["filter", "violations", "counts", "total", "fingerprint"] {
+                assert_eq!(live[field], full[field], "{group} {field}");
+            }
+            matched += usize::from(params["nets"] == json!(names) && live["total"] != 0);
+        }
+    }
+    assert!(matched > 0, "a net filter must match at least one live finding");
+    for invalid in [json!({}), json!({"holes":false}), json!({"silk":true}), json!({"outline":1}), json!([true])] {
+        assert!(session.execute(crate::CHECK_DESIGN, &json!({"live_checks":invalid})).is_err());
+    }
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// Scripted multi-family edit sequence exercising copper clearance, courtyard overlaps,
 /// silkscreen clearance, hole-to-hole, and hole-to-copper together across moves, rotations,
 /// flips, drawings, via protection, via net assignments, schematic updates, board rules,

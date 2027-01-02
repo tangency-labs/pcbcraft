@@ -376,6 +376,11 @@ fn hard_conflicts_are_limited_to_consumed_dimensions_and_memberships() {
     let conflicts: Vec<_> = report.violations.iter().filter(|finding| finding.kind == Kind::NetClassConflict).collect();
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].items, vec![via.to_string()]);
+    for checks in [drc::LiveChecks { outline: true, ..Default::default() }, drc::LiveChecks { clearance: true, ..Default::default() }] {
+        let mut job = session.live_design_check_job(&json!({}), checks).unwrap();
+        assert!((0..10_000).any(|_| job.step(1)));
+        assert!(!job.take_report().unwrap().counts.contains_key(&Kind::NetClassConflict));
+    }
 
     let q = session.clearance_query_with_rules(view(&session).target, &json!({})).unwrap();
     assert_eq!(actionable(q.pairs()), actionable(q.exhaustive_pairs()));

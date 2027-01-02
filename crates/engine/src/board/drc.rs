@@ -580,7 +580,8 @@ pub struct Violation {
     pub measure: Option<Measure>,
 }
 
-/// Whole-board outcome after waivers, before any review filters or paging.
+/// Whole-board outcome after waivers, before any review filters or paging. With `live_checks`,
+/// it covers only the selected groups.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Overall {
     pub counts: BTreeMap<Kind, usize>,
@@ -600,12 +601,19 @@ pub struct Review {
     pub overall: Overall,
     #[serde(skip)]
     legacy: bool,
+    #[serde(skip)]
+    partial: bool,
 }
 
 impl Review {
     /// Preserve the strict v1 shape for requests that predate the filter API.
     fn legacy(&self) -> bool {
         self.legacy
+    }
+
+    /// Whether only selected live groups ran, so an empty outcome does not clear the board.
+    pub fn partial(&self) -> bool {
+        self.partial
     }
 }
 
@@ -728,6 +736,8 @@ struct Findings {
     fingerprint: Fingerprint,
     page: Page,
     waivers: waivers::Applied,
+    /// Unselected checks cannot establish that a waived finding has been resolved.
+    partial: bool,
 }
 
 impl Findings {
@@ -917,7 +927,7 @@ impl Findings {
         let total: usize = self.overall_counts.values().sum();
         let incomplete: Vec<Kind> = self.overall_counts.keys().copied().filter(|kind| kind.is_incomplete()).collect();
         let warnings: usize = self.overall_counts.iter().filter(|(kind, _)| kind.is_incomplete()).map(|(_, n)| n).sum();
-        let (mut waived, stale_waivers) = self.waivers.finish(view, &incomplete);
+        let (mut waived, stale_waivers) = self.waivers.finish(view, &incomplete, self.partial);
         let mut violations: Vec<_> = listed.into_iter().map(|(_, violation)| violation).collect();
         for finding in violations.iter_mut().chain(waived.iter_mut().map(|entry| &mut entry.finding)) {
             finding.identify(effective.values);
@@ -925,6 +935,7 @@ impl Findings {
         Report {
             review: Review {
                 legacy: self.filter.is_none(),
+                partial: self.partial,
                 filter: self.filter.unwrap_or_default(),
                 overall: Overall { counts: self.overall_counts, total, errors: total - warnings, warnings, passed: total == 0 },
             },
@@ -1140,6 +1151,7 @@ fn capture_class_rules(
     view: BoardView<'_>,
     geometry: &BoardGeometry,
     effective: &super::rules::Effective,
+    live: Option<LiveChecks>,
     found: &mut Findings,
 ) -> Option<super::class_rules::Context> {
     let captured =
@@ -1187,17 +1199,23 @@ fn capture_class_rules(
     }
     let mut conflicts = BTreeMap::<(usize, String), Vec<String>>::new();
     for (name, &index) in &context.objects {
-        let mut needed = vec![ClearanceNm, EdgeClearanceNm];
-        if tracks.contains(name) {
+        let mut needed = Vec::new();
+        if live.is_none_or(|checks| checks.clearance) {
+            needed.push(ClearanceNm);
+        }
+        if live.is_none_or(|checks| checks.outline) {
+            needed.push(EdgeClearanceNm);
+        }
+        if live.is_none() && tracks.contains(name) {
             needed.push(MinTrackWidthNm);
         }
-        if vias.contains(name) {
+        if live.is_none() && vias.contains(name) {
             needed.extend([MinViaDiameterNm, MaxViaDiameterNm, MinViaDrillNm, MaxViaDrillNm, MinAnnularRingNm]);
         }
-        if plated_drill_pads.contains(name) {
+        if live.is_none() && plated_drill_pads.contains(name) {
             needed.extend([MinPlatedDrillNm, MaxPlatedDrillNm]);
         }
-        if plated_slot_pads.contains(name) {
+        if live.is_none() && plated_slot_pads.contains(name) {
             needed.extend([MinPlatedSlotWidthNm, MaxPlatedSlotWidthNm]);
         }
         if let Err(error) = context.policies[index].require(&needed) {
@@ -1409,7 +1427,7 @@ impl BoardView<'_> {
             }
         }
         let effective = self.effective_rules();
-        let class_rules = capture_class_rules(self, &geometry, &effective, &mut Findings::default());
+        let class_rules = capture_class_rules(self, &geometry, &effective, None, &mut Findings::default());
         let findings = geometry
             .clearance_pairs(effective.values.clearance_nm, class_rules.as_ref())
             .filter(|decision| [decision.first, Some(decision.second)].into_iter().flatten().any(|index| edited(&geometry.items[index].name)))
@@ -1533,7 +1551,7 @@ impl BoardView<'_> {
             Err(message) => return (self.unsupported_geometry(&effective, page, found.filter, message), None),
         };
         found.prepare(self, &geometry, usize::MAX);
-        let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
+        let class_rules = capture_class_rules(self, &geometry, &effective, None, &mut found);
         let holes = holes::board_holes(self);
         let items = &geometry.items;
         let (fill, problems) = super::fill::diagnostics_with_fill_with_workers(self, &geometry, rules, workers);
@@ -3288,7 +3306,8 @@ impl Session {
     /// lists must all match. `counts` and `total` cover matches before `offset`/`after` and
     /// `limit`. Supplying any list returns `filter` and the board-wide outcome in `overall`:
     /// `overall.total` may be nonzero even with zero matches. Omitting all lists preserves
-    /// the v1 report, where `counts` and `total` already cover the entire board.
+    /// the v1 report, where `counts` and `total` already cover the entire board. With
+    /// `live_checks`, every one of these covers only the selected groups.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
         self.check_design_with_workers(params, super::parallel::default_worker_count())
     }
@@ -3297,6 +3316,11 @@ impl Session {
     /// cores, capped at 16; WebAssembly always runs single-threaded). Read-only: changes nothing
     /// and leaves undo untouched.
     pub fn check_design_with_workers(&self, params: &Value, workers: usize) -> Result<Value, CommandError> {
+        if params.get("live_checks").is_some() {
+            let mut job = self.design_check_job(params)?;
+            while !job.step(4096) {}
+            return Ok(json!(job.take_report()));
+        }
         let (view, effective, page, filter) = self.design_check_inputs(params)?;
         Ok(json!(view.check_filtered(effective, page, filter, workers).0))
     }
@@ -3321,7 +3345,7 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint", "fabrication_profile", "kinds", "nets", "severities"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "live_checks", "fabrication_profile", "kinds", "nets", "severities"] {
                 fields.remove(name);
             }
         }
@@ -3387,7 +3411,7 @@ pub(super) use move_outline::MoveOutline;
 pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
-pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
+pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck, LiveChecks};
 
 pub mod capability;
 
